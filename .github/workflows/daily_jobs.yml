@@ -1,0 +1,55 @@
+name: Daily Job Discovery & Resume Matching
+
+on:
+  schedule:
+    # 03:30 UTC = 9:00 AM IST (Indian Standard Time, UTC+5:30)
+    - cron: '30 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  run-pipeline:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Execute JobScout Pipeline
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          ADZUNA_APP_ID: ${{ secrets.ADZUNA_APP_ID }}
+          ADZUNA_APP_KEY: ${{ secrets.ADZUNA_APP_KEY }}
+          SENDER_EMAIL: ${{ secrets.SENDER_EMAIL }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+          RECIPIENT_EMAIL: ${{ secrets.RECIPIENT_EMAIL }}
+          RESUME_TEXT: ${{ secrets.RESUME_TEXT }}
+        run: |
+          python main.py --send-email
+
+      - name: Commit and push seen_jobs.db updates
+        run: |
+          git config --local user.name "github-actions[bot]"
+          git config --local user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if [ -f seen_jobs.db ]; then
+            git add seen_jobs.db
+            if git diff --staged --quiet; then
+              echo "No new jobs added to seen_jobs.db. Working tree clean."
+            else
+              git commit -m "chore(db): update seen_jobs.db [skip ci]"
+              git push
+            fi
+          fi

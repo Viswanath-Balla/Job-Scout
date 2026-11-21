@@ -9,6 +9,7 @@ load_dotenv()
 BASE_DIR = Path(__file__).resolve().parent
 DB_PATH = BASE_DIR / os.getenv("DB_PATH", "seen_jobs.db")
 RESUME_PATH = BASE_DIR / os.getenv("RESUME_PATH", "resume.pdf")
+RESUME_TEXT = os.getenv("RESUME_TEXT", "")
 
 # Gemini Configuration
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")

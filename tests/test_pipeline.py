@@ -131,5 +131,20 @@ class TestJobScoutPipeline(unittest.TestCase):
         self.assertIn("AI", result.role_category)
         self.assertIn("Internship", result.experience_required)
 
+    def test_resume_text_secret_fallback(self):
+        import os
+        import config
+        # When resume.pdf is missing but RESUME_TEXT is set
+        fake_path = Path(self.temp_dir.name) / "non_existent_resume.pdf"
+        os.environ["RESUME_TEXT"] = "Student developer specialized in FastAPI and Gemini SDK."
+        config.RESUME_TEXT = "Student developer specialized in FastAPI and Gemini SDK."
+
+        text = extract_resume_text(fake_path)
+        self.assertIn("FastAPI and Gemini SDK", text)
+
+        # Cleanup
+        del os.environ["RESUME_TEXT"]
+        config.RESUME_TEXT = ""
+
 if __name__ == "__main__":
     unittest.main()

@@ -35,8 +35,10 @@ class JobScoreOutput(BaseModel):
 def extract_resume_text(resume_path: Path = RESUME_PATH) -> str:
     """
     Extract resume text from a PDF file using PyMuPDF (fitz).
-    If the file is not found, falls back to the default candidate profile.
+    If resume.pdf is not present, checks the RESUME_TEXT environment variable (or GitHub secret).
+    If neither is present, falls back to the default candidate profile.
     """
+    # 1. Check if resume.pdf exists in the project root
     if resume_path.exists():
         try:
             doc = pymupdf.open(str(resume_path))
@@ -53,7 +55,14 @@ def extract_resume_text(resume_path: Path = RESUME_PATH) -> str:
         except Exception as e:
             print(f"[Scorer] Warning: Failed to extract text from {resume_path}: {e}")
 
-    print(f"[Scorer] Notice: '{resume_path.name}' not found or empty. Using default candidate profile configuration.")
+    # 2. Check if RESUME_TEXT was supplied via environment variable / secret
+    from config import RESUME_TEXT
+    if RESUME_TEXT and RESUME_TEXT.strip():
+        print(f"[Scorer] Using candidate resume text from RESUME_TEXT environment variable ({len(RESUME_TEXT.strip())} chars).")
+        return RESUME_TEXT.strip()
+
+    # 3. Fallback to default candidate profile configuration
+    print(f"[Scorer] Notice: Neither '{resume_path.name}' nor RESUME_TEXT found. Using default candidate profile configuration.")
     return (
         f"Education: {CANDIDATE_PROFILE['education']}\n"
         f"Skills: {', '.join(CANDIDATE_PROFILE['skills'])}\n"
