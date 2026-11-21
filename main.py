@@ -74,6 +74,7 @@ def run_pipeline(
     min_score: int = 7,
     dry_run: bool = False,
     sample_test: bool = False,
+    send_email: bool = False,
 ):
     print_banner()
 
@@ -171,12 +172,23 @@ def run_pipeline(
     print("\n[DB Stats] Total Tracked Jobs in DB:", stats["total_seen"], "| High Matches (>=7):", stats["high_match"])
     conn.close()
 
+    # 7. Dispatch Email Digest
+    if send_email or (not dry_run and top_matches):
+        print("\n[Pipeline] Dispatching daily email digest...")
+        from emailer import send_digest_email
+        send_digest_email(
+            jobs=top_matches,
+            min_score=min_score,
+            dry_run=dry_run,
+        )
+
 def main():
     parser = argparse.ArgumentParser(description="JobScout-AI Job Fetcher & Resume Matcher")
     parser.add_argument("--limit", type=int, default=50, help="Max candidate jobs to process")
     parser.add_argument("--min-score", type=int, default=7, help="Minimum score threshold (1-10) to highlight")
     parser.add_argument("--dry-run", action="store_true", help="Do not save scored jobs or update seen jobs in DB")
     parser.add_argument("--sample-test", action="store_true", help="Run end-to-end test with sample multi-cluster jobs")
+    parser.add_argument("--send-email", action="store_true", help="Dispatch email digest of new high-match jobs")
     args = parser.parse_args()
 
     run_pipeline(
@@ -184,6 +196,7 @@ def main():
         min_score=args.min_score,
         dry_run=args.dry_run,
         sample_test=args.sample_test,
+        send_email=args.send_email,
     )
 
 if __name__ == "__main__":

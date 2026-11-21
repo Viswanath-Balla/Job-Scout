@@ -228,3 +228,4 @@ __marimo__/
 __pycache__/
 seen_jobs.db
 resume.pdf
+digest_preview.html
