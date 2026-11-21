@@ -1,0 +1,135 @@
+import unittest
+import tempfile
+from pathlib import Path
+
+from config import ROLE_CLUSTERS
+from db import init_db, is_job_seen, mark_job_seen, save_scored_job, get_top_scored_jobs
+from fetcher import is_valid_seniority, is_valid_location, matches_target_cluster
+from scorer import JobScoreOutput, heuristic_score_job, extract_resume_text
+
+class TestJobScoutPipeline(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.db_path = Path(self.temp_dir.name) / "test_seen_jobs.db"
+        self.conn = init_db(self.db_path)
+
+    def tearDown(self):
+        self.conn.close()
+        self.temp_dir.cleanup()
+
+    def test_database_deduplication(self):
+        url = "https://example.com/jobs/101"
+        title = "Junior Python Developer"
+        company = "TechCorp India"
+
+        # Initially unseen
+        self.assertFalse(is_job_seen(self.conn, url, title, company))
+
+        # Mark seen
+        mark_job_seen(self.conn, url, title, company, "Hyderabad", "Adzuna")
+
+        # Seen by exact URL
+        self.assertTrue(is_job_seen(self.conn, url, "Different Title", "OtherCo"))
+
+        # Seen by (title, company) even with different URL
+        self.assertTrue(is_job_seen(self.conn, "https://other.com/101", title, company))
+
+    def test_database_scoring_save(self):
+        job = {
+            "title": "Junior GenAI Developer",
+            "company": "DeepTech Labs",
+            "location": "Bengaluru",
+            "url": "https://example.com/genai-jr",
+            "source": "Sample",
+            "description": "Building RAG systems with FastAPI, Gemini, and LangChain.",
+        }
+        score_data = {
+            "score": 9,
+            "role_category": "AI / ML / GenAI",
+            "experience_required": "0-1 yrs",
+            "match_reason": "Direct match for Python, FastAPI, and GenAI skills.",
+        }
+        self.assertTrue(save_scored_job(self.conn, job, score_data))
+
+        top_jobs = get_top_scored_jobs(self.conn, min_score=7)
+        self.assertEqual(len(top_jobs), 1)
+        self.assertEqual(top_jobs[0]["title"], "Junior GenAI Developer")
+        self.assertEqual(top_jobs[0]["score"], 9)
+
+    def test_seniority_filter_exclusions(self):
+        # Must discard senior/lead/manager/architect
+        disallowed = [
+            ("Senior Python Developer", "Looking for seasoned backend dev"),
+            ("Lead Machine Learning Engineer", "Lead a team of engineers"),
+            ("Engineering Manager", "Manage backend operations"),
+            ("Principal Cloud Architect", "10+ years required"),
+            ("Software Engineer", "Must have minimum 5 years of experience"),
+            ("Data Scientist", "Requires 3+ years in production ML"),
+        ]
+        for title, desc in disallowed:
+            valid, reason = is_valid_seniority(title, desc)
+            self.assertFalse(valid, f"Expected '{title}' with '{desc}' to be discarded, but got valid. Reason: {reason}")
+
+    def test_seniority_filter_inclusions(self):
+        # Must accept entry-level, fresher, GET, intern
+        allowed = [
+            ("Junior Python Developer", "Freshers welcome to apply"),
+            ("Associate Machine Learning Engineer", "0-2 years of experience with Python"),
+            ("Graduate Engineer Trainee (GET)", "Looking for 2026/2027 graduates"),
+            ("Data Science Intern", "Internship for college students"),
+            ("FastAPI Backend Trainee", "0-1 years hands-on experience"),
+        ]
+        for title, desc in allowed:
+            valid, reason = is_valid_seniority(title, desc)
+            self.assertTrue(valid, f"Expected '{title}' to be accepted, but got: {reason}")
+
+    def test_location_filter(self):
+        self.assertTrue(is_valid_location("Bengaluru, Karnataka"))
+        self.assertTrue(is_valid_location("Hyderabad, Telangana"))
+        self.assertTrue(is_valid_location("Pune, Maharashtra"))
+        self.assertTrue(is_valid_location("Chennai, Tamil Nadu"))
+        self.assertTrue(is_valid_location("Mumbai, Maharashtra"))
+        self.assertTrue(is_valid_location("Remote - India"))
+        self.assertTrue(is_valid_location("Worldwide (Work From Home)"))
+
+        # Disallow irrelevant outside locations
+        self.assertFalse(is_valid_location("London, UK"))
+        self.assertFalse(is_valid_location("New York, NY, USA"))
+        self.assertFalse(is_valid_location("Berlin, Germany"))
+
+    def test_role_cluster_matching(self):
+        # Cluster 1: AI / ML / GenAI
+        matched, cluster = matches_target_cluster("Associate GenAI Engineer", "LangChain and LLMs")
+        self.assertTrue(matched)
+        self.assertEqual(cluster, "AI / ML / GenAI")
+
+        # Cluster 2: Data Science & Analytics
+        matched, cluster = matches_target_cluster("Data Analyst Trainee", "SQL and BI reporting")
+        self.assertTrue(matched)
+        self.assertEqual(cluster, "Data Science & Analytics")
+
+        # Cluster 3: Backend / Python / SWE
+        matched, cluster = matches_target_cluster("Junior Python Developer", "FastAPI APIs")
+        self.assertTrue(matched)
+        self.assertEqual(cluster, "Backend / Python / SWE")
+
+        # Cluster 4: Data & Cloud
+        matched, cluster = matches_target_cluster("Associate Data Engineer", "ETL and DuckDB")
+        self.assertTrue(matched)
+        self.assertEqual(cluster, "Data & Cloud")
+
+    def test_pydantic_schema_and_heuristic_scorer(self):
+        job = {
+            "title": "Junior Python / GenAI Intern",
+            "company": "AI StartUp",
+            "location": "Bengaluru",
+            "description": "Internship for 2027 batch. Work with Python, FastAPI, Gemini API, and SQL.",
+        }
+        result = heuristic_score_job(job)
+        self.assertIsInstance(result, JobScoreOutput)
+        self.assertGreaterEqual(result.score, 7)
+        self.assertIn("AI", result.role_category)
+        self.assertIn("Internship", result.experience_required)
+
+if __name__ == "__main__":
+    unittest.main()
