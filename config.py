@@ -15,10 +15,33 @@ RESUME_TEXT = os.getenv("RESUME_TEXT", "")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
 
-# Adzuna API Configuration
-ADZUNA_APP_ID = os.getenv("ADZUNA_APP_ID", "")
-ADZUNA_APP_KEY = os.getenv("ADZUNA_APP_KEY", "")
-ADZUNA_COUNTRY = "in"
+# RapidAPI / JSearch Configuration
+# Free tier: 200 requests/month (https://rapidapi.com/letscrape-6bRBa3qguO5/api/jsearch)
+RAPIDAPI_KEY = os.getenv("RAPIDAPI_KEY", "")
+JSEARCH_DATE_POSTED = os.getenv("JSEARCH_DATE_POSTED", "3days")
+
+# SerpApi Google Jobs Configuration (Optional secondary source)
+# Free tier: 100 searches/month (https://serpapi.com/)
+SERPAPI_KEY = os.getenv("SERPAPI_KEY", "")
+
+# Direct ATS Tracking (Configurable company slugs)
+GREENHOUSE_COMPANY_SLUGS = [
+    s.strip()
+    for s in os.getenv(
+        "GREENHOUSE_COMPANY_SLUGS",
+        "postman,razorpay,cred,swiggy,groww,atlan",
+    ).split(",")
+    if s.strip()
+]
+
+LEVER_COMPANY_SLUGS = [
+    s.strip()
+    for s in os.getenv(
+        "LEVER_COMPANY_SLUGS",
+        "browserstack,hotstar,atlan",
+    ).split(",")
+    if s.strip()
+]
 
 # Email & SMTP Configuration
 SENDER_EMAIL = os.getenv("SENDER_EMAIL", "")
@@ -195,19 +218,14 @@ ROLE_CLUSTERS = {
     ],
 }
 
-# Grouped search queries for search APIs
-SEARCH_QUERIES = [
-    "Python Developer",
-    "FastAPI",
-    "Machine Learning",
-    "AI Engineer",
-    "GenAI",
-    "Data Scientist",
-    "Data Analyst",
-    "Graduate Engineer Trainee",
-    "Junior Backend Engineer",
-    "Associate Data Engineer",
-    "MLOps",
+# Focused JSearch queries covering the 4 clusters across target hubs
+# 5 daily queries * 30 days = 150 calls/month (safely under 180 calls/month quota)
+JSEARCH_QUERIES = [
+    "AI OR Machine Learning OR GenAI Engineer Hyderabad Bengaluru Pune Mumbai Chennai India",
+    "Data Scientist OR Data Analyst junior fresher Hyderabad Bengaluru Pune Mumbai Chennai India",
+    "Python FastAPI Developer OR Backend Engineer fresher SDE 1 GET Hyderabad Bengaluru Pune Mumbai Chennai India",
+    "Data Engineer OR AWS Cloud Developer junior fresher Hyderabad Bengaluru Pune Mumbai Chennai India",
+    "Software Engineer Intern OR AI Intern Hyderabad Bengaluru Pune Mumbai Chennai India",
 ]
 
 # Candidate Profile Defaults

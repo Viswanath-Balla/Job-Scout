@@ -4,7 +4,13 @@ from pathlib import Path
 
 from config import ROLE_CLUSTERS
 from db import init_db, is_job_seen, mark_job_seen, save_scored_job, get_top_scored_jobs
-from fetcher import is_valid_seniority, is_valid_location, matches_target_cluster
+from fetcher import (
+    JobPosting,
+    is_valid_seniority,
+    is_valid_location,
+    matches_target_cluster,
+    clean_html,
+)
 from scorer import JobScoreOutput, heuristic_score_job, extract_resume_text
 
 class TestJobScoutPipeline(unittest.TestCase):
@@ -17,6 +23,33 @@ class TestJobScoutPipeline(unittest.TestCase):
         self.conn.close()
         self.temp_dir.cleanup()
 
+    def test_job_posting_model(self):
+        posting = JobPosting(
+            title="Junior Python Developer",
+            company="TechCorp India",
+            location="Bengaluru, Karnataka",
+            description="<p>FastAPI backend role for freshers</p>",
+            apply_url="https://example.com/apply/101",
+            source="JSearch",
+            posted_at="2026-11-20T10:00:00Z",
+        )
+        self.assertEqual(posting.title, "Junior Python Developer")
+        self.assertEqual(posting.apply_url, "https://example.com/apply/101")
+        self.assertEqual(posting.url, "https://example.com/apply/101")
+        self.assertEqual(posting.get("url"), "https://example.com/apply/101")
+        self.assertEqual(posting["url"], "https://example.com/apply/101")
+        self.assertIn("url", posting)
+
+        as_dict = posting.to_dict()
+        self.assertIsInstance(as_dict, dict)
+        self.assertEqual(as_dict["apply_url"], "https://example.com/apply/101")
+        self.assertEqual(as_dict["url"], "https://example.com/apply/101")
+
+    def test_clean_html(self):
+        raw = "<div>Senior &amp; Junior <b>Python</b> Dev</div>"
+        clean = clean_html(raw)
+        self.assertEqual(clean, "Senior & Junior Python Dev")
+
     def test_database_deduplication(self):
         url = "https://example.com/jobs/101"
         title = "Junior Python Developer"
@@ -26,7 +59,7 @@ class TestJobScoutPipeline(unittest.TestCase):
         self.assertFalse(is_job_seen(self.conn, url, title, company))
 
         # Mark seen
-        mark_job_seen(self.conn, url, title, company, "Hyderabad", "Adzuna")
+        mark_job_seen(self.conn, url, title, company, "Hyderabad", "JSearch")
 
         # Seen by exact URL
         self.assertTrue(is_job_seen(self.conn, url, "Different Title", "OtherCo"))
