@@ -36,10 +36,6 @@ JobScout-AI discovers entry-level, fresher, and internship roles across multiple
 
 ## 📋 User Setup Checklist
 
-> [!TIP]
-> **⚡ Interactive Web Checklist Available:**
-> Open or double-click **[`checklist.html`](checklist.html)** in your browser for an interactive checklist where you can click to tick/untick steps, watch the progress bar update in real time, and auto-save your progress!
-
 Follow this checklist to get JobScout-AI configured, tested locally, and automated in GitHub Actions:
 
 ### 🛠️ Phase 1: Local Environment
