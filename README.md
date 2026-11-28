@@ -1,63 +1,102 @@
-# JobScout-AI
+# 🎯 JobScout-AI
 
-> Automated daily job discovery and resume-matching pipeline powered by Google Gemini, Python, SQLite, and GitHub Actions.
+[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg?logo=python&logoColor=white)](https://www.python.org/)
+[![Google Gemini](https://img.shields.io/badge/LLM-Google%20Gemini-orange.svg?logo=google&logoColor=white)](https://aistudio.google.com/)
+[![SQLite](https://img.shields.io/badge/Database-SQLite-003B57.svg?logo=sqlite&logoColor=white)](https://www.sqlite.org/)
+[![GitHub Actions](https://img.shields.io/badge/Automated-GitHub%20Actions-2088FF.svg?logo=githubactions&logoColor=white)](https://github.com/features/actions)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+
+> **Automated daily job discovery and resume-matching pipeline powered by Google Gemini, Python, SQLite, and GitHub Actions.**
 
 JobScout-AI discovers entry-level, fresher, and internship roles across multiple job boards and ATS portals, pre-filters them by location, function, and seniority, deduplicates candidates against an SQLite database, scores unseen jobs against your resume using batched Gemini LLM evaluations, and dispatches a clean, styled HTML email digest every morning via Gmail SMTP.
 
 ---
 
-## Table of Contents
+## 📋 Table of Contents
 
-1. [Project Overview & Architecture](#project-overview--architecture)
-2. [Cloning & Local Environment Setup](#cloning--local-environment-setup)
-3. [Configuration & Environment Variables (`.env`)](#configuration--environment-variables-env)
-   - [Environment Variable Reference Table](#environment-variable-reference-table)
-   - [How to Obtain API Keys & Credentials](#how-to-obtain-api-keys--credentials)
-4. [Running Locally & Testing](#running-locally--testing)
-   - [Running the Main Pipeline (`main.py`)](#running-the-main-pipeline-mainpy)
-   - [Testing the Email Dispatcher (`emailer.py`)](#testing-the-email-dispatcher-emailerpy)
-   - [Running the Test Suite (`pytest`)](#running-the-test-suite-pytest)
-5. [Setting Up Automated Daily Runs via GitHub Actions](#setting-up-automated-daily-runs-via-github-actions)
-   - [Workflow Details](#workflow-details)
-   - [Adding Repository Secrets](#adding-repository-secrets)
-   - [Enabling Workflow Write Permissions](#enabling-workflow-write-permissions)
-   - [Triggering a Manual Test Run](#triggering-a-manual-test-run)
-   - [Operational Caveats & Best Practices](#operational-caveats--best-practices)
+- [📋 User Setup Checklist](#-user-setup-checklist)
+- [🌟 Project Overview & Architecture](#-project-overview--architecture)
+- [💻 Cloning & Local Environment Setup](#-cloning--local-environment-setup)
+- [⚙️ Configuration & Environment Variables (`.env`)](#️-configuration--environment-variables-env)
+  - [Environment Variable Reference Table](#environment-variable-reference-table)
+  - [How to Obtain API Keys & Credentials](#how-to-obtain-api-keys--credentials)
+- [🚀 Running Locally & Testing](#-running-locally--testing)
+  - [Running the Main Pipeline (`main.py`)](#running-the-main-pipeline-mainpy)
+  - [Testing the Email Dispatcher (`emailer.py`)](#testing-the-email-dispatcher-emailerpy)
+  - [Running the Test Suite (`pytest`)](#running-the-test-suite-pytest)
+- [🤖 Setting Up Automated Daily Runs via GitHub Actions](#-setting-up-automated-daily-runs-via-github-actions)
+  - [Workflow Details](#workflow-details)
+  - [Adding Repository Secrets](#adding-repository-secrets)
+  - [Enabling Workflow Write Permissions](#enabling-workflow-write-permissions)
+  - [Triggering a Manual Test Run](#triggering-a-manual-test-run)
+  - [Operational Caveats & Best Practices](#operational-caveats--best-practices)
+- [📜 License](#-license)
 
 ---
 
-## Project Overview & Architecture
+## 📋 User Setup Checklist
+
+Follow this checklist to get JobScout-AI configured, tested locally, and automated in GitHub Actions:
+
+### 🛠️ Phase 1: Local Environment
+- [ ] **Clone repository**: Clone `JobScout-AI` and navigate into the root directory.
+- [ ] **Create virtual environment**: Run `python -m venv .venv` and activate it.
+- [ ] **Install dependencies**: Run `pip install -r requirements.txt`.
+- [ ] **Initialize `.env`**: Copy `.env.example` to `.env`.
+- [ ] **Add your resume**: Place `resume.pdf` in the project root (or set `RESUME_TEXT` in `.env`).
+
+### 🔑 Phase 2: Credentials & Keys
+- [ ] **Google Gemini API Key**: Get key from [Google AI Studio](https://aistudio.google.com/) and set `GEMINI_API_KEY`.
+- [ ] **RapidAPI JSearch Key**: Subscribe to the free plan on [RapidAPI JSearch](https://rapidapi.com/letscrape-6bRBa3qguO5/api/jsearch) and set `RAPIDAPI_KEY`.
+- [ ] **Gmail App Password**: Enable 2-Step Verification and generate a 16-character App Password at [Google App Passwords](https://myaccount.google.com/apppasswords).
+- [ ] **SMTP Config**: Fill `SENDER_EMAIL`, `GMAIL_APP_PASSWORD`, and `RECIPIENT_EMAIL` in `.env`.
+
+### 🧪 Phase 3: Local Verification
+- [ ] **Run test suite**: Execute `pytest -v` (all 18 tests should pass).
+- [ ] **Verify SMTP**: Run `python emailer.py --verify-smtp` to confirm Gmail authentication.
+- [ ] **Run sample pipeline test**: Run `python main.py --sample-test --dry-run` to test scoring and filtering offline.
+- [ ] **(Optional) Send test email**: Run `python emailer.py --send` to receive a sample digest in your inbox.
+
+### 🤖 Phase 4: GitHub Actions Cloud Automation
+- [ ] **Add Repository Secrets**: Add the 9 required secrets in GitHub (`Settings -> Secrets and variables -> Actions`).
+- [ ] **Enable Write Permissions**: Set **Workflow permissions** to **Read and write permissions** in `Settings -> Actions -> General`.
+- [ ] **Manual Workflow Run**: Go to the **Actions** tab $\rightarrow$ **Daily Job Discovery & Resume Matching** $\rightarrow$ **Run workflow**.
+- [ ] **Verify Inbox**: Confirm delivery of the daily digest email and check that `seen_jobs.db` was committed back to the repository.
+
+---
+
+## 🌟 Project Overview & Architecture
 
 JobScout-AI automates the entire job search lifecycle for early-career technologists (graduating batches, freshers, and junior engineers with 0–2 years of experience):
 
 ```
 ┌────────────────────────────────────────────────────────────────────────────────────────┐
-│                                 1. Multi-Source Ingestion                              │
+│                               1. 🌐 Multi-Source Ingestion                             │
 │   • JSearch (RapidAPI)   • Remotive API   • Remote OK API   • Greenhouse & Lever ATS   │
 │   • SerpApi Google Jobs (Optional secondary source)                                    │
 └───────────────────────────────────────────┬────────────────────────────────────────────┘
                                             │
                                             ▼
 ┌────────────────────────────────────────────────────────────────────────────────────────┐
-│                              2. Deterministic Pre-Filtering                            │
-│   • Location Filter: Target Tech Hubs (Hyderabad, Bengaluru, Mumbai, Pune, Chennai),   │
-│     Remote, Worldwide, and India-wide roles.                                           │
-│   • Function Filter: Discards non-tech titles (sales, HR, marketing, telecaller)      │
-│     unless overridden by engineering/data/AI terms.                                    │
-│   • Seniority Filter: Excludes Senior/Lead/Manager/Architect roles and 3+ years reqs;  │
+│                             2. 🔍 Deterministic Pre-Filtering                          │
+│   • Location: Target Hubs (Hyderabad, Bengaluru, Mumbai, Pune, Chennai), Remote,      │
+│     Worldwide, and India-wide roles.                                                   │
+│   • Function: Discards non-tech titles (sales, HR, marketing, telecaller) unless      │
+│     overridden by engineering/data/AI terms.                                           │
+│   • Seniority: Excludes Senior/Lead/Manager/Architect roles and 3+ years reqs;        │
 │     preserves intern, fresher, GET, trainee, SDE-1, and 0-2 yrs roles.                 │
 └───────────────────────────────────────────┬────────────────────────────────────────────┘
                                             │
                                             ▼
 ┌────────────────────────────────────────────────────────────────────────────────────────┐
-│                              3. SQLite Deduplication                                  │
+│                             3. 🗄️ SQLite Deduplication                                 │
 │   • Checks URL, title, and company against seen_jobs.db                                │
 │   • Skips previously evaluated jobs to conserve API quotas and prevent duplicate emails│
 └───────────────────────────────────────────┬────────────────────────────────────────────┘
                                             │
                                             ▼
 ┌────────────────────────────────────────────────────────────────────────────────────────┐
-│                      4. Resilient Gemini Prompt-Batched Scoring                        │
+│                     4. 🧠 Resilient Gemini Prompt-Batched Scoring                      │
 │   • Cleans HTML & trims descriptions to ~1,600 chars of high-signal requirements       │
 │   • Batches 5 jobs per Gemini API request using Pydantic structured JSON schemas       │
 │   • Primary model (e.g. gemini-3.8-flash) ──> Fallbacks (e.g. gemini-3.5-flash)       │
@@ -67,7 +106,7 @@ JobScout-AI automates the entire job search lifecycle for early-career technolog
                                             │
                                             ▼
 ┌────────────────────────────────────────────────────────────────────────────────────────┐
-│                           5. Digest & Database Persistence                             │
+│                          5. 📬 Digest & Database Persistence                           │
 │   • Records evaluated jobs and scores (1-10) in SQLite (seen_jobs.db)                  │
 │   • Generates responsive HTML + plain-text daily email digest via Gmail SMTP           │
 │   • Categorizes top roles (score >= 7) into 4 clusters:                                │
@@ -77,7 +116,7 @@ JobScout-AI automates the entire job search lifecycle for early-career technolog
 
 ---
 
-## Cloning & Local Environment Setup
+## 💻 Cloning & Local Environment Setup
 
 ### 1. Clone the Repository
 
@@ -136,13 +175,13 @@ cp .env.example .env
 ### 5. Add Your Resume
 
 JobScout-AI's resume text extractor (`scorer.extract_resume_text()`) looks for candidate information in the following three-tier priority order:
-1. **Local PDF file (`resume.pdf`)**: Place your resume PDF in the root of the project as `resume.pdf` (or point `RESUME_PATH` in `.env` to its path). PyMuPDF will automatically parse its text.
-2. **`RESUME_TEXT` environment variable**: If `resume.pdf` does not exist on disk, the pipeline checks for a plain-text summary in `RESUME_TEXT` (defined in `.env` or passed via GitHub Secrets).
-3. **Built-in `CANDIDATE_PROFILE` fallback**: If neither the PDF file nor `RESUME_TEXT` is found, the pipeline falls back to the default profile defined in `config.py` (B.Tech CSE AI/ML, 2027 graduate with Python, FastAPI, LangChain, and SQL skills).
+1. **📄 Local PDF file (`resume.pdf`)**: Place your resume PDF in the root of the project as `resume.pdf` (or point `RESUME_PATH` in `.env` to its path). PyMuPDF will automatically parse its text.
+2. **📝 `RESUME_TEXT` environment variable**: If `resume.pdf` does not exist on disk, the pipeline checks for a plain-text summary in `RESUME_TEXT` (defined in `.env` or passed via GitHub Secrets).
+3. **⚙️ Built-in `CANDIDATE_PROFILE` fallback**: If neither the PDF file nor `RESUME_TEXT` is found, the pipeline falls back to the default profile defined in `config.py` (B.Tech CSE AI/ML, 2027 graduate with Python, FastAPI, LangChain, and SQL skills).
 
 ---
 
-## Configuration & Environment Variables (`.env`)
+## ⚙️ Configuration & Environment Variables (`.env`)
 
 ### Environment Variable Reference Table
 
@@ -169,7 +208,7 @@ JobScout-AI's resume text extractor (`scorer.extract_resume_text()`) looks for c
 
 ### How to Obtain API Keys & Credentials
 
-#### 1. Google Gemini API (`GEMINI_API_KEY`, `GEMINI_MODEL`, `GEMINI_FALLBACK_MODELS`)
+#### 1. 🧠 Google Gemini API (`GEMINI_API_KEY`, `GEMINI_MODEL`, `GEMINI_FALLBACK_MODELS`)
 1. Go to [Google AI Studio](https://aistudio.google.com/).
 2. Sign in with your Google account and click **Get API key** $\rightarrow$ **Create API key**.
 3. Copy the generated key and set it as `GEMINI_API_KEY` in your `.env`.
@@ -178,7 +217,7 @@ JobScout-AI's resume text extractor (`scorer.extract_resume_text()`) looks for c
    - `GEMINI_FALLBACK_MODELS="gemini-3.5-flash,gemini-2.5-flash"`: If the primary model experiences transient `503 Service Unavailable` errors or hits daily rate limits (`RESOURCE_EXHAUSTED` / `PerDay`), JobScout-AI automatically fails over to these models before resorting to offline heuristic scoring.
    - Synchronous prompt batching (5 jobs per request) ensures a run evaluating 30 candidate jobs consumes only ~6 Gemini API calls, keeping you well within free-tier daily quotas.
 
-#### 2. RapidAPI / JSearch API (`RAPIDAPI_KEY`, `JSEARCH_DATE_POSTED`)
+#### 2. ⚡ RapidAPI / JSearch API (`RAPIDAPI_KEY`, `JSEARCH_DATE_POSTED`)
 1. Create a free account at [RapidAPI](https://rapidapi.com/).
 2. Navigate to the [JSearch API page on RapidAPI](https://rapidapi.com/letscrape-6bRBa3qguO5/api/jsearch).
 3. Click **Subscribe to Test** and select the **Basic (Free)** plan (includes **200 requests/month** at zero cost).
@@ -188,12 +227,12 @@ JobScout-AI's resume text extractor (`scorer.extract_resume_text()`) looks for c
    - Recommended: `"week"` or `"3days"`.
    - **Monthly Quota Budgeting**: JobScout-AI runs 6 concise queries per pipeline execution. At 1 run per day $\times$ 6 queries = **180 requests/month**, staying safely inside the 200/month free tier. Avoid running full queries multiple times a day or setting `num_pages > 1` on the free tier.
 
-#### 3. SerpApi Google Jobs (`SERPAPI_KEY`) &mdash; Optional
+#### 3. 🔍 SerpApi Google Jobs (`SERPAPI_KEY`) &mdash; Optional
 1. If you wish to query Google Jobs through SerpApi as a secondary source, sign up at [SerpApi](https://serpapi.com/) (includes 100 free searches/month).
 2. Copy your API Key and paste it into `SERPAPI_KEY`.
 3. If you do not wish to use SerpApi, leave it blank (`SERPAPI_KEY=""`). JobScout-AI gracefully skips SerpApi if the key is empty.
 
-#### 4. Gmail SMTP Setup (`SENDER_EMAIL`, `GMAIL_APP_PASSWORD`, `RECIPIENT_EMAIL`)
+#### 4. ✉️ Gmail SMTP Setup (`SENDER_EMAIL`, `GMAIL_APP_PASSWORD`, `RECIPIENT_EMAIL`)
 To allow JobScout-AI to send formatted emails through Google's SMTP servers:
 1. Ensure **2-Step Verification** is turned ON for your Google account:
    - Go to [Google Account Security](https://myaccount.google.com/security).
@@ -212,7 +251,7 @@ To allow JobScout-AI to send formatted emails through Google's SMTP servers:
 > [!CAUTION]
 > Never use your personal Gmail login password. Gmail SMTP strictly requires a 16-character App Password when 2-Step Verification is active.
 
-#### 5. Direct ATS Slugs (`GREENHOUSE_COMPANY_SLUGS`, `LEVER_COMPANY_SLUGS`)
+#### 5. 🏢 Direct ATS Slugs (`GREENHOUSE_COMPANY_SLUGS`, `LEVER_COMPANY_SLUGS`)
 JobScout-AI scrapes public JSON feeds from Greenhouse and Lever directly without requiring any API keys.
 - **Greenhouse**: When you visit a company's job board at `https://boards.greenhouse.io/<company_slug>`, the last segment is the slug. For example, for `https://boards.greenhouse.io/postman`, the slug is `postman`.
 - **Lever**: When you visit `https://jobs.lever.co/<company_slug>`, the slug is the identifier. For example, `https://jobs.lever.co/browserstack` uses `browserstack`.
@@ -220,7 +259,7 @@ JobScout-AI scrapes public JSON feeds from Greenhouse and Lever directly without
 
 ---
 
-## Running Locally & Testing
+## 🚀 Running Locally & Testing
 
 ### Running the Main Pipeline (`main.py`)
 
@@ -335,17 +374,17 @@ tests/test_pipeline.py::TestJobScoutPipeline::test_trim_job_description PASSED [
 
 ---
 
-## Setting Up Automated Daily Runs via GitHub Actions
+## 🤖 Setting Up Automated Daily Runs via GitHub Actions
 
 JobScout-AI is configured to run automatically in the cloud every day via GitHub Actions.
 
 ### Workflow Details
 
 The workflow is defined in `.github/workflows/daily_jobs.yml`:
-- **Schedule**: Runs automatically at `03:30 UTC` daily (**9:00 AM IST**).
-- **Manual Trigger**: Supports on-demand execution via `workflow_dispatch`.
-- **Environment**: Runs on `ubuntu-latest` with Python 3.11 (`actions/checkout@v6` and `actions/setup-python@v6`).
-- **Database Persistence**: After running `python main.py --send-email`, the workflow checks if `seen_jobs.db` was modified. If new jobs were scored, it automatically commits and pushes the updated SQLite database back to the repo with commit message `chore(db): update seen_jobs.db [skip ci]`.
+- **⏰ Schedule**: Runs automatically at `03:30 UTC` daily (**9:00 AM IST**).
+- **🔘 Manual Trigger**: Supports on-demand execution via `workflow_dispatch`.
+- **💻 Environment**: Runs on `ubuntu-latest` with Python 3.11 (`actions/checkout@v6` and `actions/setup-python@v6`).
+- **💾 Database Persistence**: After running `python main.py --send-email`, the workflow checks if `seen_jobs.db` was modified. If new jobs were scored, it automatically commits and pushes the updated SQLite database back to the repo with commit message `chore(db): update seen_jobs.db [skip ci]`.
 
 ---
 
@@ -405,24 +444,24 @@ Once secrets and permissions are configured, test the workflow immediately:
 
 ### Operational Caveats & Best Practices
 
-1. **Pull Database Updates Locally (`git pull --rebase`):**
+1. **🔄 Pull Database Updates Locally (`git pull --rebase`):**
    - Because GitHub Actions automatically commits `seen_jobs.db` back to `main` after each run, remember to pull remote changes before making local edits:
      ```bash
      git pull --rebase origin main
      ```
    - This ensures your local database remains synchronized with the cloud run, preventing merge conflicts on binary SQLite files.
 
-2. **Managing JSearch Monthly Free Quota:**
+2. **📊 Managing JSearch Monthly Free Quota:**
    - RapidAPI's free plan allows **200 requests/month**.
    - With 6 daily queries $\times$ 30 days = 180 requests/month, the schedule is designed to stay within quota.
    - If you trigger manual workflow runs repeatedly or increase queries in `config.py`, monitor your usage at [RapidAPI Developer Dashboard](https://rapidapi.com/developer/dashboard) to avoid hitting request limits.
 
-3. **GitHub Actions 60-Day Inactivity Rule:**
+3. **⏰ GitHub Actions 60-Day Inactivity Rule:**
    - GitHub automatically pauses scheduled cron workflows for repositories that have had no code commits or repository activity for 60 consecutive days.
    - If your daily emails stop arriving after a few months, check the Actions tab. GitHub displays a banner allowing you to re-enable scheduled runs with a single click.
 
 ---
 
-## License
+## 📜 License
 
 This project is licensed under the MIT License. Feel free to modify and adapt it for your own job search!
