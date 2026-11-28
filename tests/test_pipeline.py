@@ -8,10 +8,19 @@ from fetcher import (
     JobPosting,
     is_valid_seniority,
     is_valid_location,
+    is_non_target_role,
     matches_target_cluster,
     clean_html,
 )
-from scorer import JobScoreOutput, heuristic_score_job, extract_resume_text
+from scorer import (
+    JobScoreOutput,
+    JobScoreItem,
+    BatchScoreResponse,
+    heuristic_score_job,
+    extract_resume_text,
+    trim_job_description,
+    score_jobs_in_batches,
+)
 
 class TestJobScoutPipeline(unittest.TestCase):
     def setUp(self):
@@ -90,11 +99,12 @@ class TestJobScoutPipeline(unittest.TestCase):
         self.assertEqual(top_jobs[0]["score"], 9)
 
     def test_seniority_filter_exclusions(self):
-        # Must discard senior/lead/manager/architect
+        # Must discard senior/lead/manager/architect/head
         disallowed = [
             ("Senior Python Developer", "Looking for seasoned backend dev"),
             ("Lead Machine Learning Engineer", "Lead a team of engineers"),
             ("Engineering Manager", "Manage backend operations"),
+            ("Head of AI", "Oversee AI strategy across org"),
             ("Principal Cloud Architect", "10+ years required"),
             ("Software Engineer", "Must have minimum 5 years of experience"),
             ("Data Scientist", "Requires 3+ years in production ML"),
@@ -104,13 +114,14 @@ class TestJobScoutPipeline(unittest.TestCase):
             self.assertFalse(valid, f"Expected '{title}' with '{desc}' to be discarded, but got valid. Reason: {reason}")
 
     def test_seniority_filter_inclusions(self):
-        # Must accept entry-level, fresher, GET, intern
+        # Must accept entry-level, fresher, GET, intern, and general non-senior roles
         allowed = [
             ("Junior Python Developer", "Freshers welcome to apply"),
             ("Associate Machine Learning Engineer", "0-2 years of experience with Python"),
             ("Graduate Engineer Trainee (GET)", "Looking for 2026/2027 graduates"),
             ("Data Science Intern", "Internship for college students"),
             ("FastAPI Backend Trainee", "0-1 years hands-on experience"),
+            ("Software Engineer", "Build backend services using Python and FastAPI."),
         ]
         for title, desc in allowed:
             valid, reason = is_valid_seniority(title, desc)
@@ -124,6 +135,8 @@ class TestJobScoutPipeline(unittest.TestCase):
         self.assertTrue(is_valid_location("Mumbai, Maharashtra"))
         self.assertTrue(is_valid_location("Remote - India"))
         self.assertTrue(is_valid_location("Worldwide (Work From Home)"))
+        self.assertTrue(is_valid_location("Remote"))
+        self.assertTrue(is_valid_location(""))
 
         # Disallow irrelevant outside locations
         self.assertFalse(is_valid_location("London, UK"))
@@ -163,6 +176,59 @@ class TestJobScoutPipeline(unittest.TestCase):
         self.assertGreaterEqual(result.score, 7)
         self.assertIn("AI", result.role_category)
         self.assertIn("Internship", result.experience_required)
+
+    def test_non_target_role_filtering_and_heuristic_other(self):
+        # Should reject pure non-target functions
+        for title in ["Remote Office Assistant", "Inside Sales Contractor", "Freelance Writer", "Content - Intern"]:
+            rejected, reason = is_non_target_role(title)
+            self.assertTrue(rejected, f"Expected '{title}' to be rejected as non-target")
+
+        # Should allow if title also has engineering/data/AI override
+        for title in ["Content Data Analyst", "Sales Engineer", "Marketing AI Developer"]:
+            rejected, _ = is_non_target_role(title)
+            self.assertFalse(rejected, f"Expected '{title}' to be allowed due to tech override")
+
+        # Heuristic scorer should assign cluster='Other' and score <= 2 for non-tech jobs
+        non_tech_job = {
+            "title": "Remote Office Assistant",
+            "company": "Acme Corp",
+            "location": "Remote",
+            "description": "Manage calendars, answer emails, and schedule meetings.",
+        }
+        res = heuristic_score_job(non_tech_job)
+        self.assertEqual(res.role_category, "Other")
+        self.assertLessEqual(res.score, 2)
+
+    def test_trim_job_description(self):
+        long_desc = (
+            "<p>About us: We are a global technology company building cloud platforms.</p> "
+            + ("Filler corporate text about culture and perks. " * 40)
+            + "<p>Requirements: Python, FastAPI, SQL, DuckDB, and Gemini API experience. Location: Remote India.</p>"
+        )
+        trimmed = trim_job_description(long_desc, max_chars=1600)
+        self.assertLessEqual(len(trimmed), 1603)
+        self.assertNotIn("<p>", trimmed)
+        self.assertIn("Requirements: Python, FastAPI", trimmed)
+
+    def test_score_jobs_in_batches_offline_and_chunking(self):
+        jobs = [
+            {
+                "title": f"Junior Python Developer #{i}",
+                "company": f"TechCo {i}",
+                "location": "Bengaluru",
+                "description": "Entry-level Python and FastAPI backend role.",
+                "url": f"https://example.com/{i}",
+                "source": "Test",
+            }
+            for i in range(7)
+        ]
+        pairs, stats = score_jobs_in_batches(jobs, resume_text="Python FastAPI", batch_size=5, api_key="")
+        self.assertEqual(len(pairs), 7)
+        self.assertEqual(stats["total_candidates"], 7)
+        self.assertEqual(len(stats["heuristic_fallback_jobs"]), 7)
+        for job, score_out in pairs:
+            self.assertIsInstance(score_out, JobScoreOutput)
+            self.assertGreaterEqual(score_out.score, 7)
 
     def test_resume_text_secret_fallback(self):
         import os

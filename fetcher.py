@@ -17,6 +17,8 @@ from config import (
     EXCLUDE_EXP_PATTERNS,
     ENTRY_LEVEL_MARKERS,
     ROLE_CLUSTERS,
+    NON_TARGET_TITLE_KEYWORDS,
+    TARGET_OVERRIDE_KEYWORDS,
 )
 
 class JobPosting(BaseModel):
@@ -110,11 +112,11 @@ def matches_target_cluster(title: str, description: str = "") -> Tuple[bool, Opt
 
 def is_valid_location(location_str: str) -> bool:
     """
-    Validate if location is within target Indian tech hubs or India-friendly remote.
+    Validate if location is empty, Remote, Worldwide, India, or within target Indian tech hubs.
     Target Cities: Hyderabad, Bengaluru/Bangalore, Mumbai, Pune, Chennai.
     """
-    if not location_str:
-        return False
+    if not location_str or not location_str.strip():
+        return True
     loc = location_str.lower()
 
     # Check target cities
@@ -122,7 +124,7 @@ def is_valid_location(location_str: str) -> bool:
         if city in loc:
             return True
 
-    # Check remote keywords
+    # Check remote / worldwide / India keywords
     for remote_kw in REMOTE_LOCATIONS:
         if remote_kw in loc:
             return True
@@ -131,10 +133,10 @@ def is_valid_location(location_str: str) -> bool:
 
 def is_valid_seniority(title: str, description: str = "") -> Tuple[bool, str]:
     """
-    Strict seniority filter:
-    1. Reject any Senior/Lead/Manager/Architect/Staff/Principal/Director/VP titles.
-    2. Reject any mention requiring 3+ years experience.
-    3. Accept Entry-level, Fresher, GET, Associate (0-2 yrs), Internships.
+    Hard-filter only obvious senior/non-entry roles:
+    1. Reject Senior/Sr./Lead/Staff/Principal/Architect/Head/Director/VP/Manager titles.
+    2. Reject roles clearly requiring 3+ years of experience.
+    All other roles pass through so Gemini evaluates nuanced fit.
     """
     title_lower = title.lower()
     desc_lower = description.lower()
@@ -151,16 +153,32 @@ def is_valid_seniority(title: str, description: str = "") -> Tuple[bool, str]:
         match = re.search(exp_pat, full_text)
         if match:
             matched_str = match.group(0)
-            return False, f"Disallowed experience requirement detected: '{matched_str}'"
+            return False, f"Disallowed experience requirement ({matched_str})"
 
-    # Rule 3: Allow if clear entry-level/fresher markers are present
-    has_entry_marker = any(marker in title_lower or marker in desc_lower[:600] for marker in ENTRY_LEVEL_MARKERS)
+    return True, "Passed hard seniority filter"
 
-    is_cluster_match, _ = matches_target_cluster(title, description)
-    if not is_cluster_match and not has_entry_marker:
-        return False, "Does not match target role clusters or entry-level markers"
+def is_non_target_role(title: str) -> Tuple[bool, str]:
+    """
+    Reject obvious non-tech/non-analytics roles early if title matches non-target functions
+    unless the title also explicitly contains target engineering/data/AI keywords.
+    Returns (is_rejected, reason).
+    """
+    title_lower = title.lower()
+    matched_non_target = None
+    for kw in NON_TARGET_TITLE_KEYWORDS:
+        if re.search(rf"\b{re.escape(kw)}\b", title_lower):
+            matched_non_target = kw
+            break
 
-    return True, "Valid entry-level/fresher role"
+    if not matched_non_target:
+        return False, ""
+
+    # Allow if title explicitly contains a target engineering/data/AI override keyword
+    for override_kw in TARGET_OVERRIDE_KEYWORDS:
+        if re.search(rf"\b{re.escape(override_kw)}\b", title_lower):
+            return False, ""
+
+    return True, f"Non-target role function ('{matched_non_target}')"
 
 # ==============================================================================
 # SOURCE 1: JSearch API (RapidAPI)
@@ -171,65 +189,88 @@ def fetch_jsearch_jobs(
 ) -> List[JobPosting]:
     """
     Query the JSearch RapidAPI endpoint across the 4 clusters in India.
-    Free tier: 200 requests/month. 4-5 daily queries keep usage under 150/month.
+    Uses 30.0s timeout with 1 retry on timeout/5xx and logs non-200 status/body clearly.
     """
     if not RAPIDAPI_KEY:
         print("[Fetcher] RAPIDAPI_KEY not found in environment. Skipping JSearch live query.")
         return []
 
     jobs: List[JobPosting] = []
-    url = "https://jsearch.p.rapidapi.com/search"
+    url = "https://jsearch.p.rapidapi.com/search-v2"
     headers = {
-        "x-rapidapi-key": RAPIDAPI_KEY,
-        "x-rapidapi-host": "jsearch.p.rapidapi.com",
+        "X-RapidAPI-Key": RAPIDAPI_KEY,
+        "X-RapidAPI-Host": "jsearch.p.rapidapi.com",
     }
 
-    with httpx.Client(timeout=12.0) as client:
+    with httpx.Client(timeout=30.0) as client:
         for query in queries:
-            try:
-                params = {
-                    "query": query,
-                    "country": "in",
-                    "date_posted": date_posted,
-                    "employment_types": "FULLTIME,INTERN",
-                    "num_pages": "1",
-                }
-                resp = client.get(url, headers=headers, params=params)
-                if resp.status_code == 200:
-                    data = resp.json()
-                    results = data.get("data", [])
-                    for item in results:
-                        title = clean_html(item.get("job_title", ""))
-                        company = clean_html(item.get("employer_name", "Unknown"))
-                        city = item.get("job_city") or ""
-                        state = item.get("job_state") or ""
-                        country = item.get("job_country") or "India"
-                        is_remote = item.get("job_is_remote", False)
+            params = {
+                "query": query,
+                "page": "1",
+                "num_pages": "2",
+                "country": "in",
+                "date_posted": date_posted,
+            }
+            resp = None
+            for attempt in range(2):  # Initial attempt + 1 retry on timeout/5xx
+                try:
+                    resp = client.get(url, headers=headers, params=params)
+                    if resp.status_code >= 500 and attempt == 0:
+                        print(f"[Fetcher] JSearch 5xx ({resp.status_code}) for '{query}'; retrying once...")
+                        continue
+                    break
+                except httpx.TimeoutException as e:
+                    if attempt == 0:
+                        print(f"[Fetcher] JSearch timeout for '{query}'; retrying once...")
+                        continue
+                    print(f"[Fetcher] JSearch timeout after retry for '{query}': {e}")
+                    resp = None
+                except Exception as e:
+                    print(f"[Fetcher] JSearch request error for '{query}': {e}")
+                    resp = None
+                    break
 
-                        if is_remote:
-                            location = f"Remote ({city}, India)" if city else "Remote (India)"
-                        else:
-                            loc_parts = [p for p in [city, state, country] if p]
-                            location = ", ".join(loc_parts) or "India"
+            if resp is None:
+                continue
 
-                        apply_url = item.get("job_apply_link") or item.get("job_google_link") or ""
-                        desc = clean_html(item.get("job_description", ""))
-                        posted_at = item.get("job_posted_at_datetime_utc") or item.get("job_posted_at_timestamp")
+            if resp.status_code == 200:
+                payload = resp.json()
+                raw_data = payload.get("data", [])
+                results = raw_data.get("jobs", []) if isinstance(raw_data, dict) else raw_data
+                for item in results:
+                    title = clean_html(item.get("job_title", ""))
+                    company = clean_html(item.get("employer_name", "Unknown"))
+                    city = item.get("job_city") or ""
+                    state = item.get("job_state") or ""
+                    country = item.get("job_country") or "India"
+                    is_remote = item.get("job_is_remote", False)
 
-                        if title and apply_url:
-                            jobs.append(JobPosting(
-                                title=title,
-                                company=company,
-                                location=location,
-                                description=desc,
-                                apply_url=apply_url,
-                                source="JSearch",
-                                posted_at=str(posted_at) if posted_at else None,
-                            ))
-                else:
-                    print(f"[Fetcher] JSearch API returned status {resp.status_code} for query: {query[:40]}...")
-            except Exception as e:
-                print(f"[Fetcher] JSearch error for query '{query[:30]}...': {e}")
+                    if is_remote:
+                        location = f"Remote ({city}, India)" if city else "Remote (India)"
+                    else:
+                        loc_parts = [p for p in [city, state, country] if p]
+                        location = ", ".join(loc_parts) or "India"
+
+                    apply_url = item.get("job_apply_link") or item.get("job_google_link") or ""
+                    desc = clean_html(item.get("job_description", ""))
+                    posted_at = item.get("job_posted_at_datetime_utc") or item.get("job_posted_at_timestamp")
+
+                    if title and apply_url:
+                        jobs.append(JobPosting(
+                            title=title,
+                            company=company,
+                            location=location,
+                            description=desc,
+                            apply_url=apply_url,
+                            source="JSearch",
+                            posted_at=str(posted_at) if posted_at else None,
+                        ))
+            else:
+                body_preview = resp.text[:300].replace("\n", " ")
+                print(
+                    f"[Fetcher] JSearch API non-200 response ({resp.status_code}) "
+                    f"for query '{query}': {body_preview}"
+                )
 
     print(f"[Fetcher] JSearch retrieved {len(jobs)} jobs.")
     return jobs
@@ -468,62 +509,98 @@ def fetch_lever_jobs(slugs: List[str] = LEVER_COMPANY_SLUGS) -> List[JobPosting]
 def fetch_and_filter_all_jobs() -> List[JobPosting]:
     """
     Ingest jobs across JSearch, optional SerpApi, Remotive, RemoteOK, and ATS feeds.
-    Strictly filters by:
-    1. Location (Hyderabad, Bengaluru, Mumbai, Pune, Chennai or India-friendly Remote).
-    2. Seniority (0-2 yrs, freshers, GET, internships; rejects 3+ yrs & Sr/Lead/Manager).
-    3. Target role cluster (AI/ML/GenAI, Data Science, Python/SWE, Data & Cloud).
+    Applies light hard-filtering (target/remote/empty location + no Senior/3+ yrs)
+    so Gemini evaluates nuanced fit in scorer.py.
     """
     raw_jobs: List[JobPosting] = []
+    source_counts: Dict[str, int] = {}
 
     print("[Fetcher] Ingesting jobs from JSearch RapidAPI...")
-    raw_jobs.extend(fetch_jsearch_jobs())
+    jsearch_jobs = fetch_jsearch_jobs()
+    source_counts["JSearch"] = len(jsearch_jobs)
+    raw_jobs.extend(jsearch_jobs)
 
     if SERPAPI_KEY:
         print("[Fetcher] Ingesting jobs from SerpApi Google Jobs...")
-        raw_jobs.extend(fetch_serpapi_jobs())
+        serpapi_jobs = fetch_serpapi_jobs()
+        source_counts["SerpApi"] = len(serpapi_jobs)
+        raw_jobs.extend(serpapi_jobs)
 
     print("[Fetcher] Ingesting jobs from Remotive...")
-    raw_jobs.extend(fetch_remotive_jobs())
+    remotive_jobs = fetch_remotive_jobs()
+    source_counts["Remotive"] = len(remotive_jobs)
+    raw_jobs.extend(remotive_jobs)
 
     print("[Fetcher] Ingesting jobs from Remote OK...")
-    raw_jobs.extend(fetch_remoteok_jobs())
+    remoteok_jobs = fetch_remoteok_jobs()
+    source_counts["Remote OK"] = len(remoteok_jobs)
+    raw_jobs.extend(remoteok_jobs)
 
     print("[Fetcher] Ingesting jobs from Greenhouse ATS...")
-    raw_jobs.extend(fetch_greenhouse_jobs())
+    gh_jobs = fetch_greenhouse_jobs()
+    source_counts["Greenhouse"] = len(gh_jobs)
+    raw_jobs.extend(gh_jobs)
 
     print("[Fetcher] Ingesting jobs from Lever ATS...")
-    raw_jobs.extend(fetch_lever_jobs())
+    lever_jobs = fetch_lever_jobs()
+    source_counts["Lever"] = len(lever_jobs)
+    raw_jobs.extend(lever_jobs)
 
-    print(f"[Fetcher] Total raw postings collected: {len(raw_jobs)}")
+    print("\n[Fetcher Diagnostic] Per-Source Fetched Counts:")
+    for src_name, cnt in source_counts.items():
+        print(f"  - {src_name}: {cnt}")
+    print(f"  - Total Raw Postings: {len(raw_jobs)}")
 
-    # In-memory deduplication and filtering
+    if raw_jobs:
+        print("\n[Fetcher Diagnostic] Sample Fetched Postings (up to 5):")
+        for idx, sample in enumerate(raw_jobs[:5], start=1):
+            print(f"  {idx}. [{sample.source}] {sample.title} @ {sample.company} ({sample.location})")
+
+    # In-memory deduplication and hard filtering
     filtered_jobs: List[JobPosting] = []
     seen_keys = set()
+    rejection_reasons: Dict[str, int] = {}
+
+    def record_rejection(reason: str) -> None:
+        rejection_reasons[reason] = rejection_reasons.get(reason, 0) + 1
 
     for job in raw_jobs:
         # Check in-memory duplication
         key = f"{job.title.lower()}::{job.company.lower()}"
         if job.apply_url in seen_keys or key in seen_keys:
+            record_rejection("Duplicate (in-memory)")
             continue
         seen_keys.add(job.apply_url)
         seen_keys.add(key)
 
-        # 1. Location validation
+        # 1. Location validation (allows empty, Remote, Worldwide, India, target cities)
         if not is_valid_location(job.location):
+            record_rejection("Location outside target cities/India/Remote")
             continue
 
-        # 2. Seniority validation
-        valid_seniority, _ = is_valid_seniority(job.title, job.description)
+        # 2. Block obvious non-target functions early (unless tech/data/AI override in title)
+        non_target, non_target_reason = is_non_target_role(job.title)
+        if non_target:
+            record_rejection(non_target_reason)
+            continue
+
+        # 3. Hard seniority validation (only rejects Senior/Sr./Lead/Staff/Principal/Architect/Head/Director/VP/Manager or 3+ yrs)
+        valid_seniority, reason = is_valid_seniority(job.title, job.description)
         if not valid_seniority:
+            record_rejection(reason)
             continue
 
-        # 3. Target cluster validation
-        is_cluster, cluster_name = matches_target_cluster(job.title, job.description)
-        if not is_cluster:
-            continue
-
-        job.inferred_cluster = cluster_name
+        # 3. Tag inferred cluster as metadata (never drop if unmatched; let Gemini score nuanced fit)
+        _, cluster_name = matches_target_cluster(job.title, job.description)
+        job.inferred_cluster = cluster_name or "General / Unclassified"
         filtered_jobs.append(job)
 
-    print(f"[Fetcher] Postings after seniority, cluster & location filtering: {len(filtered_jobs)}")
+    print("\n[Fetcher Diagnostic] Pre-Filter Rejection Breakdown:")
+    if rejection_reasons:
+        for reason, cnt in sorted(rejection_reasons.items(), key=lambda x: x[1], reverse=True):
+            print(f"  - {reason}: {cnt}")
+    else:
+        print("  - None (0 postings rejected)")
+
+    print(f"\n[Fetcher] Postings passing to Gemini scorer: {len(filtered_jobs)}")
     return filtered_jobs

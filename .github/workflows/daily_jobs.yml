@@ -31,8 +31,10 @@ jobs:
       - name: Execute JobScout Pipeline
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ secrets.GEMINI_MODEL }}
+          GEMINI_FALLBACK_MODELS: ${{ secrets.GEMINI_FALLBACK_MODELS }}
           RAPIDAPI_KEY: ${{ secrets.RAPIDAPI_KEY }}
-          SERPAPI_KEY: ${{ secrets.SERPAPI_KEY }}
+          JSEARCH_DATE_POSTED: ${{ secrets.JSEARCH_DATE_POSTED }}
           SENDER_EMAIL: ${{ secrets.SENDER_EMAIL }}
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
           RECIPIENT_EMAIL: ${{ secrets.RECIPIENT_EMAIL }}

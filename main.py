@@ -14,8 +14,7 @@ from db import (
 from fetcher import fetch_and_filter_all_jobs
 from scorer import (
     extract_resume_text,
-    score_job_with_gemini,
-    heuristic_score_job,
+    score_jobs_in_batches,
 )
 
 def create_sample_jobs() -> List[Dict[str, Any]]:
@@ -70,7 +69,7 @@ def print_banner():
     print("=" * 70)
 
 def run_pipeline(
-    limit: int = 50,
+    limit: int = 30,
     min_score: int = 7,
     dry_run: bool = False,
     sample_test: bool = False,
@@ -95,9 +94,9 @@ def run_pipeline(
         for job in raw_candidates:
             v_loc = is_valid_location(job["location"])
             v_sen, reason = is_valid_seniority(job["title"], job["description"])
-            v_clu, cluster_name = matches_target_cluster(job["title"], job["description"])
-            if v_loc and v_sen and v_clu:
-                job["inferred_cluster"] = cluster_name
+            _, cluster_name = matches_target_cluster(job["title"], job["description"])
+            if v_loc and v_sen:
+                job["inferred_cluster"] = cluster_name or "General / Unclassified"
                 candidates.append(job)
             else:
                 print(f"[Filter] Discarded '{job['title']}': {reason}")
@@ -109,34 +108,43 @@ def run_pipeline(
 
     print(f"\n[Pipeline] Found {len(candidates)} candidate jobs matching location and seniority filters.")
 
-    # 4. Deduplication & Scoring
-    scored_count = 0
+    # 4. Deduplication & Batched Scoring
+    unseen_candidates = []
     skipped_count = 0
+
+    for job in candidates:
+        url = job.get("url", "")
+        title = job.get("title", "")
+        company = job.get("company", "")
+
+        if is_job_seen(conn, url, title, company):
+            skipped_count += 1
+            continue
+        unseen_candidates.append(job)
+
+    print(f"\n[Pipeline] Unseen candidates to evaluate: {len(unseen_candidates)} | Already seen in DB (skipped): {skipped_count}")
+
+    scored_pairs, batch_stats = score_jobs_in_batches(
+        unseen_candidates,
+        resume_text=resume_text,
+        batch_size=5,
+    )
+
+    scored_count = len(scored_pairs)
     top_matches = []
 
-    for i, job in enumerate(candidates, start=1):
+    for i, (job, score_res) in enumerate(scored_pairs, start=1):
         url = job.get("url", "")
         title = job.get("title", "")
         company = job.get("company", "")
         location = job.get("location", "")
         source = job.get("source", "")
 
-        # Check deduplication database
-        if is_job_seen(conn, url, title, company):
-            skipped_count += 1
-            continue
-
-        print(f"\n[{i}/{len(candidates)}] Evaluating: {title} @ {company} ({location})")
-        
-        # Score the job
-        score_res = score_job_with_gemini(job, resume_text)
+        print(f"\n[{i}/{scored_count}] Evaluated: {title} @ {company} ({location})")
         print(f"  -> Score: {score_res.score}/10 | Cluster: {score_res.role_category} | Exp: {score_res.experience_required}")
         print(f"  -> Reason: {score_res.match_reason}")
 
-        scored_count += 1
-
         if not dry_run:
-            # Mark seen & save scored job
             mark_job_seen(conn, url, title, company, location, source)
             save_scored_job(conn, job, score_res.model_dump())
 
@@ -146,25 +154,31 @@ def run_pipeline(
                 "company": company,
                 "location": location,
                 "score": score_res.score,
-                "category": score_res.role_category,
-                "experience": score_res.experience_required,
-                "reason": score_res.match_reason,
+                "role_category": score_res.role_category,
+                "experience_required": score_res.experience_required,
+                "match_reason": score_res.match_reason,
                 "url": url,
             })
 
-    # 5. Summary Report
+    # 5. Summary & Batching Diagnostics Report
     print("\n" + "=" * 70)
-    print(f" Pipeline Run Summary")
-    print(f" Evaluated & Scored: {scored_count} | Already Seen (Skipped): {skipped_count}")
-    print(f" Matches (Score >= {min_score}): {len(top_matches)}")
+    print(" Pipeline Run Summary")
+    print(f" Total Unseen Candidates: {batch_stats['total_candidates']} | Already Seen (Skipped): {skipped_count}")
+    print(f" Batches Sent (size=5):   {batch_stats['batches_sent']} | Total Gemini API Calls Used: {batch_stats['api_calls_used']}")
+    print(f" Single-Job Fallbacks:    {len(batch_stats['single_fallback_jobs'])} | Heuristic Fallbacks: {len(batch_stats['heuristic_fallback_jobs'])}")
+    if batch_stats["single_fallback_jobs"]:
+        print(f"   -> Single Fallback Jobs:    {', '.join(batch_stats['single_fallback_jobs'])}")
+    if batch_stats["heuristic_fallback_jobs"]:
+        print(f"   -> Heuristic Fallback Jobs: {', '.join(batch_stats['heuristic_fallback_jobs'])}")
+    print(f" Matches (Score >= {min_score}):   {len(top_matches)}")
     print("=" * 70)
 
     if top_matches:
         print("\nTOP RANKED MATCHES:")
         for idx, match in enumerate(top_matches, start=1):
             print(f"\n#{idx} [{match['score']}/10] {match['title']} - {match['company']}")
-            print(f"    Location: {match['location']} | Cluster: {match['category']} | Exp: {match['experience']}")
-            print(f"    Match Rationale: {match['reason']}")
+            print(f"    Location: {match['location']} | Cluster: {match['role_category']} | Exp: {match['experience_required']}")
+            print(f"    Match Rationale: {match['match_reason']}")
             print(f"    Apply: {match['url']}")
 
     # 6. Database Stats
@@ -184,7 +198,7 @@ def run_pipeline(
 
 def main():
     parser = argparse.ArgumentParser(description="JobScout-AI Job Fetcher & Resume Matcher")
-    parser.add_argument("--limit", type=int, default=50, help="Max candidate jobs to process")
+    parser.add_argument("--limit", type=int, default=30, help="Max candidate jobs to process (default: 30)")
     parser.add_argument("--min-score", type=int, default=7, help="Minimum score threshold (1-10) to highlight")
     parser.add_argument("--dry-run", action="store_true", help="Do not save scored jobs or update seen jobs in DB")
     parser.add_argument("--sample-test", action="store_true", help="Run end-to-end test with sample multi-cluster jobs")

@@ -1,7 +1,8 @@
 import os
 import re
+import time
 from pathlib import Path
-from typing import Dict, Any, Optional
+from typing import Dict, Any, Optional, List, Tuple
 import pymupdf  # PyMuPDF
 from pydantic import BaseModel, Field
 
@@ -9,8 +10,11 @@ from config import (
     RESUME_PATH,
     GEMINI_API_KEY,
     GEMINI_MODEL,
+    GEMINI_FALLBACK_MODELS,
     CANDIDATE_PROFILE,
 )
+from fetcher import clean_html
+
 
 class JobScoreOutput(BaseModel):
     score: int = Field(
@@ -32,13 +36,94 @@ class JobScoreOutput(BaseModel):
         description="A single concise sentence explaining why this job matches the candidate's skills and 2027 fresher/intern timeline.",
     )
 
+
+class JobScoreItem(JobScoreOutput):
+    job_id: str = Field(
+        ...,
+        description="Exact job_id string provided in the prompt for this job posting.",
+    )
+
+
+class BatchScoreResponse(BaseModel):
+    results: List[JobScoreItem] = Field(
+        ...,
+        description="List of scored job evaluations matching the provided job_ids.",
+    )
+
+
+def trim_job_description(description: str, max_chars: int = 1600) -> str:
+    """
+    Clean HTML tags/whitespace and trim a job description to ~max_chars,
+    prioritizing responsibilities, requirements, qualifications, and location/work-mode details.
+    """
+    cleaned = clean_html(description or "")
+    if len(cleaned) <= max_chars:
+        return cleaned
+
+    priority_patterns = [
+        r"\b(?:responsibilities|what you(?:'| a)?ll do|role overview|key duties)\b",
+        r"\b(?:requirements|qualifications|skills|who you are|eligibility|must have|tech stack)\b",
+        r"\b(?:location|work[- ]mode|remote|hybrid|on[- ]site|relocation|stipend|batch|2027|2026)\b",
+    ]
+
+    # Split into sentences/clauses while keeping order
+    sentences = re.split(r"(?<=[.!?])\s+|\s*[•\-\*]\s+", cleaned)
+    intro_budget = min(350, max_chars // 4)
+    selected_chunks: List[str] = []
+    used_indices = set()
+    current_len = 0
+
+    # 1. Keep brief intro context from the beginning
+    for idx, sent in enumerate(sentences):
+        s = sent.strip()
+        if not s:
+            continue
+        if current_len + len(s) + 1 <= intro_budget:
+            selected_chunks.append(s)
+            used_indices.add(idx)
+            current_len += len(s) + 1
+        else:
+            break
+
+    # 2. Prioritize sentences containing high-signal sections/keywords
+    for idx, sent in enumerate(sentences):
+        if idx in used_indices:
+            continue
+        s = sent.strip()
+        if not s:
+            continue
+        if any(re.search(pat, s, flags=re.IGNORECASE) for pat in priority_patterns):
+            if current_len + len(s) + 1 <= max_chars:
+                selected_chunks.append(s)
+                used_indices.add(idx)
+                current_len += len(s) + 1
+
+    # 3. Fill remaining budget with sequential sentences
+    for idx, sent in enumerate(sentences):
+        if idx in used_indices:
+            continue
+        s = sent.strip()
+        if not s:
+            continue
+        if current_len + len(s) + 1 <= max_chars:
+            selected_chunks.append(s)
+            used_indices.add(idx)
+            current_len += len(s) + 1
+        elif current_len == 0:
+            return s[:max_chars].rstrip()
+
+    result = " ".join(selected_chunks).strip()
+    if len(result) > max_chars:
+        return result[:max_chars].rstrip() + "..."
+    return result or cleaned[:max_chars].rstrip()
+
+
 def extract_resume_text(resume_path: Path = RESUME_PATH) -> str:
     """
-    Extract resume text from a PDF file using PyMuPDF (fitz).
+    Extract resume text from a PDF file using PyMuPDF.
     If resume.pdf is not present, checks the RESUME_TEXT environment variable (or GitHub secret).
     If neither is present, falls back to the default candidate profile.
     """
-    # 1. Check if resume.pdf exists in the project root
     if resume_path.exists():
         try:
             doc = pymupdf.open(str(resume_path))
@@ -55,13 +140,11 @@ def extract_resume_text(resume_path: Path = RESUME_PATH) -> str:
         except Exception as e:
             print(f"[Scorer] Warning: Failed to extract text from {resume_path}: {e}")
 
-    # 2. Check if RESUME_TEXT was supplied via environment variable / secret
     from config import RESUME_TEXT
     if RESUME_TEXT and RESUME_TEXT.strip():
         print(f"[Scorer] Using candidate resume text from RESUME_TEXT environment variable ({len(RESUME_TEXT.strip())} chars).")
         return RESUME_TEXT.strip()
 
-    # 3. Fallback to default candidate profile configuration
     print(f"[Scorer] Notice: Neither '{resume_path.name}' nor RESUME_TEXT found. Using default candidate profile configuration.")
     return (
         f"Education: {CANDIDATE_PROFILE['education']}\n"
@@ -69,55 +152,67 @@ def extract_resume_text(resume_path: Path = RESUME_PATH) -> str:
         f"Target Roles: {CANDIDATE_PROFILE['target_roles']}"
     )
 
+
 def heuristic_score_job(job: Dict[str, Any]) -> JobScoreOutput:
     """
     Fast offline heuristic scoring function used when GEMINI_API_KEY is not configured
-    or when testing locally without external API quota.
+    or when all Gemini models are unavailable.
     """
     title = job.get("title", "").lower()
     desc = job.get("description", "").lower()
     full_text = f"{title} {desc}"
 
-    # Target skills check
     skills = [
         "python", "fastapi", "gemini", "llm", "langchain", "scikit-learn",
         "sql", "postgresql", "mysql", "tidb", "aws", "duckdb", "websocket",
-        "machine learning", "ai"
+        "machine learning", "ai", "data science", "data analyst", "data engineer",
     ]
-    matched_skills = [s for s in skills if s in full_text]
+    matched_skills = [s for s in skills if re.search(rf"\b{re.escape(s)}\b", full_text)]
 
-    # Seniority estimation
+    tech_role_keywords = [
+        "engineer", "developer", "scientist", "analyst", "software",
+        "backend", "data", "ml", "genai", "cloud", "etl", "sde",
+    ]
+    has_tech_keyword = bool(matched_skills) or any(
+        re.search(rf"\b{re.escape(kw)}\b", full_text) for kw in tech_role_keywords
+    )
+
     experience = "0-2 yrs / Entry-level"
-    if "intern" in full_text or "internship" in full_text:
+    if re.search(r"\b(?:intern|internship)\b", full_text):
         experience = "Internship"
-    elif "fresher" in full_text or "trainee" in full_text or "get" in full_text:
+    elif re.search(r"\b(?:fresher|trainee|get)\b", full_text):
         experience = "Fresher (0 yrs)"
 
-    # Base score
-    score = 5
-    if "intern" in full_text:
-        score += 2  # High priority for 2027 grad
-    if "fresher" in full_text or "graduate" in full_text:
+    if not has_tech_keyword:
+        return JobScoreOutput(
+            score=2,
+            role_category="Other",
+            experience_required=experience,
+            match_reason="No engineering, AI/ML, data, or software keywords matched candidate profile.",
+        )
+
+    score = 4 + min(len(matched_skills), 3)
+    if re.search(r"\b(?:intern|internship)\b", title):
         score += 2
-    if any(k in full_text for k in ["python", "fastapi"]):
+    elif re.search(r"\b(?:fresher|graduate|junior|associate|trainee)\b", title):
+        score += 2
+    if any(k in matched_skills for k in ["python", "fastapi"]):
         score += 1
-    if any(k in full_text for k in ["llm", "genai", "machine learning", "ai"]):
+    if any(k in matched_skills for k in ["llm", "machine learning", "ai", "gemini", "langchain"]):
         score += 1
 
-    # Cap score
     score = min(max(score, 1), 10)
 
-    # Determine category
     category = "Backend / Python / SWE"
-    if any(k in full_text for k in ["ai", "machine learning", "genai", "llm"]):
+    if any(k in matched_skills for k in ["ai", "machine learning", "llm", "gemini", "langchain"]):
         category = "AI / ML / GenAI"
-    elif any(k in full_text for k in ["data scientist", "data analyst", "bi analyst"]):
+    elif any(k in matched_skills for k in ["data science", "data analyst"]) or re.search(r"\bdata scientist\b", full_text):
         category = "Data Science & Analytics"
-    elif any(k in full_text for k in ["data engineer", "etl", "cloud", "aws"]):
+    elif any(k in matched_skills for k in ["data engineer", "aws", "duckdb"]) or re.search(r"\b(?:etl|cloud)\b", full_text):
         category = "Data & Cloud"
 
     reason = (
-        f"Matches candidate's background in {', '.join(matched_skills[:3]) or 'software development'} "
+        f"Matches candidate's background in {', '.join(matched_skills[:3]) or 'software/engineering role'} "
         f"and aligns with 2027 graduation entry-level timeline."
     )
 
@@ -128,6 +223,90 @@ def heuristic_score_job(job: Dict[str, Any]) -> JobScoreOutput:
         match_reason=reason,
     )
 
+
+def _classify_gemini_error(err: Exception) -> str:
+    """Classify error as 'rate_limit' (429), 'transient' (503/500/504/timeout), or 'fatal'."""
+    msg = str(err).upper()
+    if "429" in msg or "RESOURCE_EXHAUSTED" in msg:
+        return "rate_limit"
+    if any(t in msg for t in ["503", "500", "504", "UNAVAILABLE", "HIGH DEMAND", "TIMEOUT"]):
+        return "transient"
+    return "fatal"
+
+
+def _call_gemini_with_retries(
+    client: Any,
+    contents: str,
+    response_schema: Any,
+    model_name: str = GEMINI_MODEL,
+) -> Tuple[Optional[Any], int]:
+    """
+    Execute synchronous client.models.generate_content with quota-safe retries:
+    - 429 RESOURCE_EXHAUSTED: at most 1 retry after 10s
+    - 503/500/504/timeout: at most 2 retries (3s, 8s) on primary model before falling back once
+      to a secondary Gemini model.
+    Returns (parsed_response_or_None, api_calls_used).
+    """
+    from google.genai import types
+
+    models_to_try = [model_name] + [m for m in GEMINI_FALLBACK_MODELS if m != model_name]
+    api_calls_used = 0
+
+    for current_model in models_to_try:
+        rate_retries = 0
+        transient_retries = 0
+
+        while True:
+            api_calls_used += 1
+            try:
+                response = client.models.generate_content(
+                    model=current_model,
+                    contents=contents,
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        response_schema=response_schema,
+                        temperature=0.2,
+                    ),
+                )
+                if response.parsed:
+                    return response.parsed, api_calls_used
+                if response.text:
+                    return response_schema.model_validate_json(response.text), api_calls_used
+                return None, api_calls_used
+
+            except Exception as e:
+                err_kind = _classify_gemini_error(e)
+                if err_kind == "rate_limit" and rate_retries < 1:
+                    rate_retries += 1
+                    print(f"[Scorer] 429 RESOURCE_EXHAUSTED on {current_model}; retrying once in 10s...")
+                    time.sleep(10)
+                    continue
+                if err_kind == "transient" and transient_retries < 2:
+                    delay = 3 if transient_retries == 0 else 8
+                    transient_retries += 1
+                    print(
+                        f"[Scorer] Transient error on {current_model}; "
+                        f"retrying in {delay}s (attempt {transient_retries}/2)..."
+                    )
+                    time.sleep(delay)
+                    continue
+
+                print(f"[Scorer] Gemini call failed on {current_model} ({err_kind}): {e}")
+                break  # Fall back to secondary model
+
+    return None, api_calls_used
+
+
+def _build_candidate_header(resume_text: str) -> str:
+    return (
+        f"You are an expert technical recruiter evaluating job matches for an undergraduate student:\n"
+        f"- Profile: {CANDIDATE_PROFILE['education']}\n"
+        f"- Core Skills: {', '.join(CANDIDATE_PROFILE['skills'])}\n"
+        f"- Timeline / Priority: Graduating in 2027. Strictly prioritizes internships, off-campus fresher drives, and entry-level positions (0-2 years of experience).\n\n"
+        f"Resume Content:\n\"\"\"\n{resume_text[:2500]}\n\"\"\"\n"
+    )
+
+
 def score_job_with_gemini(
     job: Dict[str, Any],
     resume_text: str,
@@ -135,68 +314,155 @@ def score_job_with_gemini(
     model_name: str = GEMINI_MODEL,
 ) -> JobScoreOutput:
     """
-    Score a job posting against resume text using the google-genai SDK (gemini-3.8-flash)
-    with structured output and Pydantic schema validation.
+    Score a single job posting against resume text using synchronous google-genai.
     """
-    key = api_key or GEMINI_API_KEY
+    result, _, _ = score_job_with_gemini_tracked(job, resume_text, api_key=api_key, model_name=model_name)
+    return result
+
+
+def score_job_with_gemini_tracked(
+    job: Dict[str, Any],
+    resume_text: str,
+    api_key: Optional[str] = None,
+    model_name: str = GEMINI_MODEL,
+) -> Tuple[JobScoreOutput, int, bool]:
+    """
+    Score a single job posting and return (JobScoreOutput, api_calls_used, used_heuristic).
+    """
+    key = GEMINI_API_KEY if api_key is None else api_key
     if not key:
-        return heuristic_score_job(job)
+        return heuristic_score_job(job), 0, True
 
-    try:
-        from google import genai
-        from google.genai import types
+    from google import genai
+    client = genai.Client(api_key=key)
+    trimmed_desc = trim_job_description(job.get("description", "N/A"), max_chars=1600)
 
-        client = genai.Client(api_key=key)
+    prompt = (
+        f"{_build_candidate_header(resume_text)}\n"
+        f"Job Posting to Evaluate:\n"
+        f"- Title: {job.get('title', 'N/A')}\n"
+        f"- Company: {job.get('company', 'N/A')}\n"
+        f"- Location: {job.get('location', 'N/A')}\n"
+        f"- Source: {job.get('source', 'N/A')}\n"
+        f"- Description:\n\"\"\"\n{trimmed_desc}\n\"\"\"\n\n"
+        f"Evaluation Instructions:\n"
+        f"1. Score from 1 to 10 (9-10: Perfect fit intern/fresher in Python/FastAPI/AI/ML/Data; "
+        f"7-8: Strong entry-level SWE/GET/Data Analyst; 4-6: Moderate; 1-3: Poor fit / 3+ yrs / non-tech).\n"
+        f"2. Categorize into: 'AI / ML / GenAI', 'Data Science & Analytics', 'Backend / Python / SWE', 'Data & Cloud', or 'Other'.\n"
+        f"3. State identified experience_required (e.g., 'Internship', 'Fresher / 0 yrs', '0-2 yrs').\n"
+        f"4. Write exactly one concise sentence in match_reason explaining fit or mismatch."
+    )
 
-        prompt = f"""
-You are an expert technical recruiter evaluating job matches for an undergraduate student:
-- Profile: {CANDIDATE_PROFILE['education']}
-- Core Skills: {', '.join(CANDIDATE_PROFILE['skills'])}
-- Timeline / Priority: Graduating in 2027. Strictly prioritizes internships, off-campus fresher drives, and entry-level positions (0-2 years of experience).
+    parsed, calls = _call_gemini_with_retries(client, prompt, JobScoreOutput, model_name=model_name)
+    if parsed is not None:
+        return parsed, calls, False
 
-Resume Content:
-\"\"\"
-{resume_text[:2500]}
-\"\"\"
+    print("[Scorer] Falling back to heuristic scoring for single job.")
+    return heuristic_score_job(job), calls, True
 
-Job Posting to Evaluate:
-- Title: {job.get('title', 'N/A')}
-- Company: {job.get('company', 'N/A')}
-- Location: {job.get('location', 'N/A')}
-- Source: {job.get('source', 'N/A')}
-- Description:
-\"\"\"
-{job.get('description', 'N/A')[:2000]}
-\"\"\"
 
-Evaluation Instructions:
-1. Score from 1 to 10:
-   - 9-10: Perfect fit (Internship or Fresher role focusing on Python, FastAPI, AI/ML/GenAI, SQL, or Data).
-   - 7-8: Strong fit (Entry-level SWE, GET, or Data Analyst role with overlapping stack).
-   - 4-6: Moderate fit (General tech role, lacks strong GenAI/Python emphasis or unclear experience).
-   - 1-3: Poor fit (requires 3+ years experience, senior tech stack, or irrelevant domain).
-2. Categorize the role into one of: 'AI / ML / GenAI', 'Data Science & Analytics', 'Backend / Python / SWE', or 'Data & Cloud'.
-3. State the identified experience requirement (e.g., 'Internship', 'Fresher / 0 yrs', '0-2 yrs').
-4. Write exactly one clear sentence stating why this job fits or does not fit the candidate's skills and 2027 timeline.
-"""
+def score_jobs_in_batches(
+    jobs: List[Dict[str, Any]],
+    resume_text: str,
+    batch_size: int = 5,
+    api_key: Optional[str] = None,
+    model_name: str = GEMINI_MODEL,
+) -> Tuple[List[Tuple[Dict[str, Any], JobScoreOutput]], Dict[str, Any]]:
+    """
+    Score a list of unseen candidate jobs in synchronous prompt batches of `batch_size`.
+    Falls back to single-job scoring for any missing/unparsed job_ids, and to heuristic
+    scoring if Gemini is unavailable.
 
-        response = client.models.generate_content(
-            model=model_name,
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                response_schema=JobScoreOutput,
-                temperature=0.2,
-            ),
+    Returns ([(job, JobScoreOutput), ...], diagnostics_dict).
+    """
+    stats = {
+        "total_candidates": len(jobs),
+        "batches_sent": 0,
+        "api_calls_used": 0,
+        "single_fallback_jobs": [],
+        "heuristic_fallback_jobs": [],
+    }
+    if not jobs:
+        return [], stats
+
+    key = GEMINI_API_KEY if api_key is None else api_key
+    if not key:
+        scored_pairs = []
+        for job in jobs:
+            scored_pairs.append((job, heuristic_score_job(job)))
+            stats["heuristic_fallback_jobs"].append(job.get("title", "Unknown"))
+        return scored_pairs, stats
+
+    from google import genai
+    client = genai.Client(api_key=key)
+
+    results_by_idx: Dict[int, JobScoreOutput] = {}
+
+    for start in range(0, len(jobs), batch_size):
+        chunk = jobs[start : start + batch_size]
+        stats["batches_sent"] += 1
+
+        job_blocks: List[str] = []
+        id_to_global_idx: Dict[str, int] = {}
+        for offset, job in enumerate(chunk):
+            global_idx = start + offset
+            jid = f"job_{global_idx + 1}"
+            id_to_global_idx[jid] = global_idx
+            trimmed_desc = trim_job_description(job.get("description", "N/A"), max_chars=1600)
+            job_blocks.append(
+                f"=== JOB_ID: {jid} ===\n"
+                f"Title: {job.get('title', 'N/A')}\n"
+                f"Company: {job.get('company', 'N/A')}\n"
+                f"Location: {job.get('location', 'N/A')}\n"
+                f"Source: {job.get('source', 'N/A')}\n"
+                f"Description: {trimmed_desc}\n"
+            )
+
+        prompt = (
+            f"{_build_candidate_header(resume_text)}\n"
+            f"Evaluate EACH of the following {len(chunk)} job postings independently.\n"
+            f"Return a JSON object matching BatchScoreResponse with one item per job_id.\n"
+            f"Each item MUST copy the exact `job_id` string (e.g., 'job_1').\n\n"
+            f"Scoring Rubric:\n"
+            f"- 9-10: Perfect fit (Internship or Fresher role focusing on Python, FastAPI, AI/ML/GenAI, SQL, or Data).\n"
+            f"- 7-8: Strong fit (Entry-level SWE, GET, or Data Analyst role with overlapping stack).\n"
+            f"- 4-6: Moderate fit (General tech role, lacks strong stack overlap or unclear experience).\n"
+            f"- 1-3: Poor fit (requires 3+ years experience, senior stack, or non-tech/irrelevant domain).\n"
+            f"- role_category must be one of: 'AI / ML / GenAI', 'Data Science & Analytics', 'Backend / Python / SWE', 'Data & Cloud', or 'Other'.\n"
+            f"- match_reason must be 1 concise sentence explaining fit or mismatch.\n\n"
+            + "\n".join(job_blocks)
         )
 
-        if response.parsed:
-            return response.parsed
-        elif response.text:
-            return JobScoreOutput.model_validate_json(response.text)
-        else:
-            return heuristic_score_job(job)
+        batch_resp, calls = _call_gemini_with_retries(
+            client, prompt, BatchScoreResponse, model_name=model_name
+        )
+        stats["api_calls_used"] += calls
 
-    except Exception as e:
-        print(f"[Scorer] Gemini API call error: {e}. Falling back to heuristic scoring.")
-        return heuristic_score_job(job)
+        if batch_resp is not None and hasattr(batch_resp, "results"):
+            for item in batch_resp.results:
+                if item.job_id in id_to_global_idx:
+                    g_idx = id_to_global_idx[item.job_id]
+                    results_by_idx[g_idx] = JobScoreOutput(
+                        score=item.score,
+                        role_category=item.role_category,
+                        experience_required=item.experience_required,
+                        match_reason=item.match_reason,
+                    )
+
+        # Graceful fallback for any missing/unscored jobs in this batch
+        for jid, g_idx in id_to_global_idx.items():
+            if g_idx not in results_by_idx:
+                missing_job = jobs[g_idx]
+                title_label = missing_job.get("title", jid)
+                print(f"[Scorer] Missing '{jid}' ({title_label}) in batch response; falling back to single-job scoring.")
+                stats["single_fallback_jobs"].append(title_label)
+                single_res, single_calls, used_heuristic = score_job_with_gemini_tracked(
+                    missing_job, resume_text, api_key=key, model_name=model_name
+                )
+                stats["api_calls_used"] += single_calls
+                if used_heuristic:
+                    stats["heuristic_fallback_jobs"].append(title_label)
+                results_by_idx[g_idx] = single_res
+
+    ordered_results = [(jobs[idx], results_by_idx[idx]) for idx in range(len(jobs))]
+    return ordered_results, stats

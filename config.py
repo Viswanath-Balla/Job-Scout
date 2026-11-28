@@ -14,11 +14,16 @@ RESUME_TEXT = os.getenv("RESUME_TEXT", "")
 # Gemini Configuration
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
+GEMINI_FALLBACK_MODELS = [
+    m.strip()
+    for m in os.getenv("GEMINI_FALLBACK_MODELS", "gemini-3.5-flash").split(",")
+    if m.strip()
+]
 
 # RapidAPI / JSearch Configuration
 # Free tier: 200 requests/month (https://rapidapi.com/letscrape-6bRBa3qguO5/api/jsearch)
 RAPIDAPI_KEY = os.getenv("RAPIDAPI_KEY", "")
-JSEARCH_DATE_POSTED = os.getenv("JSEARCH_DATE_POSTED", "3days")
+JSEARCH_DATE_POSTED = os.getenv("JSEARCH_DATE_POSTED", "week")
 
 # SerpApi Google Jobs Configuration (Optional secondary source)
 # Free tier: 100 searches/month (https://serpapi.com/)
@@ -65,6 +70,8 @@ REMOTE_LOCATIONS = [
     "work from home",
     "wfh",
     "anywhere",
+    "worldwide",
+    "global",
     "india",
     "telecommute",
 ]
@@ -82,6 +89,7 @@ EXCLUDE_TITLE_KEYWORDS = [
     "manager",
     "director",
     "head of",
+    "head",
     "vp",
     "vice president",
     "chief",
@@ -218,14 +226,48 @@ ROLE_CLUSTERS = {
     ],
 }
 
+# Non-target function filtering (rejected unless title also contains an engineering/data/AI override)
+NON_TARGET_TITLE_KEYWORDS = [
+    "sales",
+    "account executive",
+    "recruiter",
+    "human resources",
+    "marketing",
+    "content",
+    "copywriter",
+    "freelance writer",
+    "procurement",
+    "accounting",
+    "bookkeeper",
+    "payroll",
+    "customer support",
+    "office assistant",
+    "telecaller",
+]
+
+TARGET_OVERRIDE_KEYWORDS = [
+    "engineer",
+    "developer",
+    "scientist",
+    "analyst",
+    "data",
+    "machine learning",
+    "ai",
+    "python",
+    "sql",
+    "backend",
+    "software",
+]
+
 # Focused JSearch queries covering the 4 clusters across target hubs
-# 5 daily queries * 30 days = 150 calls/month (safely under 180 calls/month quota)
+# 6 daily queries * 30 days = 180 calls/month (under 185 calls/month)
 JSEARCH_QUERIES = [
-    "AI OR Machine Learning OR GenAI Engineer Hyderabad Bengaluru Pune Mumbai Chennai India",
-    "Data Scientist OR Data Analyst junior fresher Hyderabad Bengaluru Pune Mumbai Chennai India",
-    "Python FastAPI Developer OR Backend Engineer fresher SDE 1 GET Hyderabad Bengaluru Pune Mumbai Chennai India",
-    "Data Engineer OR AWS Cloud Developer junior fresher Hyderabad Bengaluru Pune Mumbai Chennai India",
-    "Software Engineer Intern OR AI Intern Hyderabad Bengaluru Pune Mumbai Chennai India",
+    "AI ML GenAI engineer intern fresher Hyderabad Bengaluru",
+    "Python FastAPI backend developer SDE 1 junior India",
+    "Data scientist data analyst intern fresher Pune Mumbai Chennai",
+    "Software engineer trainee GET fresher Hyderabad Bengaluru",
+    "Data engineer cloud developer junior fresher India",
+    "Machine learning AI developer remote India intern",
 ]
 
 # Candidate Profile Defaults
