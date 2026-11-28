@@ -58,6 +58,37 @@ class TestEmailer(unittest.TestCase):
         self.assertIn("Junior GenAI / Python Engineer", html)
         self.assertIn("Apply &rarr;", html)
 
+    def test_render_email_html_dynamic_model_and_safe_urls(self):
+        jobs = [
+            {
+                "title": "Valid URL Role",
+                "company": "GoodCo",
+                "location": "Bengaluru",
+                "role_category": "AI / ML / GenAI",
+                "experience_required": "Intern",
+                "score": 9,
+                "match_reason": "Great fit.",
+                "url": "https://example.com/apply",
+            },
+            {
+                "title": "Malformed URL Role",
+                "company": "BadCo",
+                "location": "Remote",
+                "role_category": "AI / ML / GenAI",
+                "experience_required": "Intern",
+                "score": 8,
+                "match_reason": "Good fit.",
+                "url": "javascript:alert(1)",
+            },
+        ]
+        grouped = group_and_sort_jobs(jobs, min_score=7)
+        html = render_email_html(grouped, recipient_email="test@example.com", gemini_model="gemini-4-hydrogen")
+
+        self.assertIn("<code>gemini-4-hydrogen</code>", html)
+        self.assertIn('href="https://example.com/apply"', html)
+        self.assertNotIn('href="javascript:alert(1)"', html)
+        self.assertIn("javascript:alert(1)", html)
+
     def test_verify_smtp_empty_credentials(self):
         success, message = verify_smtp_credentials(sender_email="", app_password="")
         self.assertFalse(success)

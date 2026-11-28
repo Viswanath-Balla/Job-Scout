@@ -20,6 +20,7 @@ from scorer import (
     extract_resume_text,
     trim_job_description,
     score_jobs_in_batches,
+    _classify_gemini_error,
 )
 
 class TestJobScoutPipeline(unittest.TestCase):
@@ -229,6 +230,19 @@ class TestJobScoutPipeline(unittest.TestCase):
         for job, score_out in pairs:
             self.assertIsInstance(score_out, JobScoreOutput)
             self.assertGreaterEqual(score_out.score, 7)
+
+    def test_classify_gemini_daily_quota_error(self):
+        err_per_day = Exception("429 RESOURCE_EXHAUSTED: GenerateRequestsPerDayPerProjectPerModel-FreeTier")
+        self.assertEqual(_classify_gemini_error(err_per_day), "daily_quota")
+
+        err_retry_delay = Exception("429 RESOURCE_EXHAUSTED: retryDelay: '59105s'")
+        self.assertEqual(_classify_gemini_error(err_retry_delay), "daily_quota")
+
+        err_rate = Exception("429 RESOURCE_EXHAUSTED: retryDelay: '15s'")
+        self.assertEqual(_classify_gemini_error(err_rate), "rate_limit")
+
+        err_503 = Exception("503 UNAVAILABLE: high demand")
+        self.assertEqual(_classify_gemini_error(err_503), "transient")
 
     def test_resume_text_secret_fallback(self):
         import os

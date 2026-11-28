@@ -225,9 +225,22 @@ def heuristic_score_job(job: Dict[str, Any]) -> JobScoreOutput:
 
 
 def _classify_gemini_error(err: Exception) -> str:
-    """Classify error as 'rate_limit' (429), 'transient' (503/500/504/timeout), or 'fatal'."""
+    """
+    Classify error as:
+    - 'daily_quota': 429/RESOURCE_EXHAUSTED with PerDay / RequestsPerDay / retryDelay > 120s
+    - 'rate_limit': transient 429/RESOURCE_EXHAUSTED
+    - 'transient': 503/500/504/UNAVAILABLE/HIGH DEMAND/TIMEOUT
+    - 'fatal': non-retryable error (e.g. 404/400/auth)
+    """
     msg = str(err).upper()
     if "429" in msg or "RESOURCE_EXHAUSTED" in msg:
+        if "PERDAY" in msg or "REQUESTS PER DAY" in msg:
+            return "daily_quota"
+        delay_match = re.search(r"RETRYDELAY['\"]?\s*[:=]\s*['\"]?(\d+(?:\.\d+)?)S", msg)
+        if delay_match and float(delay_match.group(1)) > 120:
+            return "daily_quota"
+        if re.search(r"RETRY IN \d+H", msg):
+            return "daily_quota"
         return "rate_limit"
     if any(t in msg for t in ["503", "500", "504", "UNAVAILABLE", "HIGH DEMAND", "TIMEOUT"]):
         return "transient"
@@ -239,12 +252,13 @@ def _call_gemini_with_retries(
     contents: str,
     response_schema: Any,
     model_name: str = GEMINI_MODEL,
+    exhausted_models: Optional[set] = None,
 ) -> Tuple[Optional[Any], int]:
     """
     Execute synchronous client.models.generate_content with quota-safe retries:
-    - 429 RESOURCE_EXHAUSTED: at most 1 retry after 10s
-    - 503/500/504/timeout: at most 2 retries (3s, 8s) on primary model before falling back once
-      to a secondary Gemini model.
+    - daily_quota (429 PerDay / retryDelay > 120s): fail fast, skip retries, move to next model
+    - rate_limit (429): at most 1 retry after 10s
+    - transient (503/500/504/timeout): at most 2 retries (3s, 8s) before falling back to secondary model
     Returns (parsed_response_or_None, api_calls_used).
     """
     from google.genai import types
@@ -253,6 +267,9 @@ def _call_gemini_with_retries(
     api_calls_used = 0
 
     for current_model in models_to_try:
+        if exhausted_models and current_model in exhausted_models:
+            continue
+
         rate_retries = 0
         transient_retries = 0
 
@@ -276,6 +293,14 @@ def _call_gemini_with_retries(
 
             except Exception as e:
                 err_kind = _classify_gemini_error(e)
+                if err_kind == "daily_quota":
+                    if exhausted_models is not None:
+                        exhausted_models.add(current_model)
+                    print(
+                        f"[Scorer] Daily quota exhausted on {current_model}; "
+                        f"skipping retries and moving to fallback."
+                    )
+                    break
                 if err_kind == "rate_limit" and rate_retries < 1:
                     rate_retries += 1
                     print(f"[Scorer] 429 RESOURCE_EXHAUSTED on {current_model}; retrying once in 10s...")
@@ -325,16 +350,20 @@ def score_job_with_gemini_tracked(
     resume_text: str,
     api_key: Optional[str] = None,
     model_name: str = GEMINI_MODEL,
+    client: Optional[Any] = None,
+    exhausted_models: Optional[set] = None,
 ) -> Tuple[JobScoreOutput, int, bool]:
     """
     Score a single job posting and return (JobScoreOutput, api_calls_used, used_heuristic).
     """
     key = GEMINI_API_KEY if api_key is None else api_key
-    if not key:
+    if not key and client is None:
         return heuristic_score_job(job), 0, True
 
-    from google import genai
-    client = genai.Client(api_key=key)
+    if client is None:
+        from google import genai
+        client = genai.Client(api_key=key)
+
     trimmed_desc = trim_job_description(job.get("description", "N/A"), max_chars=1600)
 
     prompt = (
@@ -353,7 +382,13 @@ def score_job_with_gemini_tracked(
         f"4. Write exactly one concise sentence in match_reason explaining fit or mismatch."
     )
 
-    parsed, calls = _call_gemini_with_retries(client, prompt, JobScoreOutput, model_name=model_name)
+    parsed, calls = _call_gemini_with_retries(
+        client,
+        prompt,
+        JobScoreOutput,
+        model_name=model_name,
+        exhausted_models=exhausted_models,
+    )
     if parsed is not None:
         return parsed, calls, False
 
@@ -395,6 +430,7 @@ def score_jobs_in_batches(
 
     from google import genai
     client = genai.Client(api_key=key)
+    exhausted_models: set = set()
 
     results_by_idx: Dict[int, JobScoreOutput] = {}
 
@@ -434,7 +470,11 @@ def score_jobs_in_batches(
         )
 
         batch_resp, calls = _call_gemini_with_retries(
-            client, prompt, BatchScoreResponse, model_name=model_name
+            client,
+            prompt,
+            BatchScoreResponse,
+            model_name=model_name,
+            exhausted_models=exhausted_models,
         )
         stats["api_calls_used"] += calls
 
@@ -457,7 +497,12 @@ def score_jobs_in_batches(
                 print(f"[Scorer] Missing '{jid}' ({title_label}) in batch response; falling back to single-job scoring.")
                 stats["single_fallback_jobs"].append(title_label)
                 single_res, single_calls, used_heuristic = score_job_with_gemini_tracked(
-                    missing_job, resume_text, api_key=key, model_name=model_name
+                    missing_job,
+                    resume_text,
+                    api_key=key,
+                    model_name=model_name,
+                    client=client,
+                    exhausted_models=exhausted_models,
                 )
                 stats["api_calls_used"] += single_calls
                 if used_heuristic:
