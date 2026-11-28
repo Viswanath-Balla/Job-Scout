@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 import smtplib
 from datetime import datetime
@@ -19,7 +20,12 @@ from config import (
     GEMINI_MODEL,
 )
 
-# Standard Category Mapping
+# Standard Track & Category Ordering
+TRACK_ORDER = [
+    "Internships",
+    "Full-Time (FTE)",
+]
+
 CATEGORY_ORDER = [
     "AI / GenAI / ML",
     "Data Science & Analytics",
@@ -85,16 +91,49 @@ HTML_TEMPLATE = """<!DOCTYPE html>
   .content {
     padding: 30px 36px;
   }
+  .track-section {
+    margin-bottom: 42px;
+  }
+  .track-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 12px 16px;
+    border-radius: 8px;
+    margin-bottom: 20px;
+    font-size: 20px;
+    font-weight: 800;
+    letter-spacing: -0.3px;
+  }
+  .track-header-internships {
+    background: #eff6ff;
+    color: #1e3a8a;
+    border-left: 5px solid #2563eb;
+  }
+  .track-header-fte {
+    background: #ecfdf5;
+    color: #064e3b;
+    border-left: 5px solid #10b981;
+  }
+  .track-count {
+    font-size: 13px;
+    font-weight: 700;
+    padding: 4px 12px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.85);
+    color: #0f172a;
+    margin-left: 10px;
+  }
   .category-section {
-    margin-bottom: 36px;
+    margin-bottom: 28px;
   }
   .category-title {
-    font-size: 18px;
+    font-size: 16px;
     font-weight: 700;
     color: #0f172a;
-    padding-bottom: 8px;
+    padding-bottom: 6px;
     border-bottom: 2px solid #e2e8f0;
-    margin-bottom: 16px;
+    margin-bottom: 14px;
     display: flex;
     align-items: center;
   }
@@ -228,8 +267,9 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     <p>Targeted job discovery & resume-match report for <strong>{{ recipient_email }}</strong></p>
     <div class="meta-badges">
       <span class="meta-badge">📅 {{ date_str }}</span>
-      <span class="meta-badge">🎯 {{ total_jobs }} High-Match Roles (Score ≥ 7)</span>
-      <span class="meta-badge">🎓 2027 B.Tech CSE (AI & ML)</span>
+      <span class="meta-badge">🎯 {{ total_jobs }} High-Match Roles (Score ≥ {{ min_score }})</span>
+      <span class="meta-badge">🎓 {{ track_counts.get('Internships', 0) }} Internships</span>
+      <span class="meta-badge">💼 {{ track_counts.get('Full-Time (FTE)', 0) }} Full-Time (FTE)</span>
       <span class="meta-badge">📍 Hyderabad | Bengaluru | Mumbai | Pune | Chennai | Remote</span>
     </div>
   </div>
@@ -237,63 +277,76 @@ HTML_TEMPLATE = """<!DOCTYPE html>
   <div class="content">
     {% if total_jobs == 0 %}
       <div class="empty-notice">
-        No new jobs met the score threshold (≥ 7) in this cycle. The crawler will re-scan across Adzuna and feeds in the next scheduled run.
+        No new jobs met the score threshold (≥ {{ min_score }}) in this cycle. The crawler will re-scan across configured sources in the next scheduled run.
       </div>
     {% else %}
-      {% for category in categories %}
-        {% set jobs = grouped_jobs.get(category, []) %}
-        {% if jobs %}
-          <div class="category-section">
-            <div class="category-title">
-              {{ category }}
-              <span class="category-count">{{ jobs|length }}</span>
+      {% for track in tracks %}
+        {% set track_map = grouped_jobs.get(track, {}) %}
+        {% set track_total = track_counts.get(track, 0) %}
+        {% if track_total > 0 %}
+          <div class="track-section">
+            <div class="track-header {% if track == 'Internships' %}track-header-internships{% else %}track-header-fte{% endif %}">
+              <span>{% if track == 'Internships' %}🎓{% else %}💼{% endif %} {{ track }}</span>
+              <span class="track-count">{{ track_total }} {{ 'role' if track_total == 1 else 'roles' }}</span>
             </div>
-            <table class="jobs-table">
-              <thead>
-                <tr>
-                  <th style="width: 10%;">Score</th>
-                  <th style="width: 25%;">Role Title</th>
-                  <th style="width: 15%;">Company</th>
-                  <th style="width: 15%;">Location</th>
-                  <th style="width: 10%;">Exp / Type</th>
-                  <th style="width: 15%;">Why It Matches</th>
-                  <th style="width: 10%; text-align: center;">Apply</th>
-                </tr>
-              </thead>
-              <tbody>
-                {% for job in jobs %}
-                  <tr>
-                    <td>
-                      <span class="score-badge score-{{ job.score }}">
-                        {{ job.score }}/10
-                      </span>
-                    </td>
-                    <td>
-                      <div class="job-title">{{ job.title }}</div>
-                    </td>
-                    <td>
-                      <span class="company-name">{{ job.company }}</span>
-                    </td>
-                    <td>
-                      <span class="location-tag">📍 {{ job.location }}</span>
-                    </td>
-                    <td>
-                      <span class="exp-tag">{{ job.experience_required }}</span>
-                    </td>
-                    <td>
-                      <div class="match-reason">{{ job.match_reason }}</div>
-                    </td>
-                    <td style="text-align: center;">
-                      {% if job.url and (job.url.startswith('http://') or job.url.startswith('https://')) %}
-                        <a href="{{ job.url }}" target="_blank" class="apply-btn">Apply &rarr;</a>
-                      {% else %}
-                        <span class="exp-tag">{{ job.url or 'N/A' }}</span>
-                      {% endif %}
-                    </td>
-                  </tr>
-                {% endfor %}
-              </tbody>
-            </table>
+
+            {% for category in categories %}
+              {% set jobs = track_map.get(category, []) %}
+              {% if jobs %}
+                <div class="category-section">
+                  <div class="category-title">
+                    {{ category }}
+                    <span class="category-count">{{ jobs|length }}</span>
+                  </div>
+                  <table class="jobs-table">
+                    <thead>
+                      <tr>
+                        <th style="width: 10%;">Score</th>
+                        <th style="width: 25%;">Role Title</th>
+                        <th style="width: 15%;">Company</th>
+                        <th style="width: 15%;">Location</th>
+                        <th style="width: 10%;">Exp / Type</th>
+                        <th style="width: 15%;">Why It Matches</th>
+                        <th style="width: 10%; text-align: center;">Apply</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {% for job in jobs %}
+                        <tr>
+                          <td>
+                            <span class="score-badge score-{{ job.score }}">
+                              {{ job.score }}/10
+                            </span>
+                          </td>
+                          <td>
+                            <div class="job-title">{{ job.title or 'Untitled Role' }}</div>
+                          </td>
+                          <td>
+                            <span class="company-name">{{ job.company or 'Unknown' }}</span>
+                          </td>
+                          <td>
+                            <span class="location-tag">📍 {{ job.location or 'India / Remote' }}</span>
+                          </td>
+                          <td>
+                            <span class="exp-tag">{{ job.experience_required or 'Entry-Level' }}</span>
+                          </td>
+                          <td>
+                            <div class="match-reason">{{ job.match_reason or '' }}</div>
+                          </td>
+                          <td style="text-align: center;">
+                            {% if job.url and (job.url.startswith('http://') or job.url.startswith('https://')) %}
+                              <a href="{{ job.url }}" target="_blank" class="apply-btn">Apply &rarr;</a>
+                            {% else %}
+                              <span class="exp-tag">{{ job.url or 'N/A' }}</span>
+                            {% endif %}
+                          </td>
+                        </tr>
+                      {% endfor %}
+                    </tbody>
+                  </table>
+                </div>
+              {% endif %}
+            {% endfor %}
           </div>
         {% endif %}
       {% endfor %}
@@ -324,75 +377,143 @@ def map_to_standard_category(raw_category: Optional[str]) -> str:
         return "Python / Backend / SWE"
     return "Python / Backend / SWE"
 
+def classify_employment_type(job: Dict[str, Any]) -> str:
+    """
+    Classify a job into 'Internships' or 'Full-Time (FTE)' based on
+    employment_type, experience_required, and title.
+    """
+    employment_type = str(job.get("employment_type") or "").lower()
+    exp_req = str(job.get("experience_required") or "").lower()
+    title = str(job.get("title") or "").lower()
+
+    combined = f"{employment_type} {exp_req} {title}"
+    if re.search(r"\b(?:intern|internship|interns)\b", combined):
+        return "Internships"
+
+    return "Full-Time (FTE)"
+
+
 def group_and_sort_jobs(
     jobs: List[Dict[str, Any]],
     min_score: int = 7,
-) -> Dict[str, List[Dict[str, Any]]]:
+) -> Dict[str, Dict[str, List[Dict[str, Any]]]]:
     """
-    Filter jobs with score >= min_score, map to standard category clusters,
-    and sort each cluster by highest score first.
+    Filter jobs with score >= min_score, group first by track ('Internships' vs 'Full-Time (FTE)')
+    and then by canonical job role category, sorting each role group by score descending.
     """
-    grouped: Dict[str, List[Dict[str, Any]]] = {cat: [] for cat in CATEGORY_ORDER}
+    grouped: Dict[str, Dict[str, List[Dict[str, Any]]]] = {
+        track: {cat: [] for cat in CATEGORY_ORDER}
+        for track in TRACK_ORDER
+    }
 
     for job in jobs:
-        score = int(job.get("score", 0))
+        try:
+            score = int(job.get("score", 0))
+        except (TypeError, ValueError):
+            score = 0
         if score < min_score:
             continue
 
+        track = classify_employment_type(job)
         raw_cat = job.get("role_category") or job.get("category") or ""
         standard_cat = map_to_standard_category(raw_cat)
-        if standard_cat not in grouped:
-            grouped[standard_cat] = []
-        grouped[standard_cat].append(job)
 
-    # Sort each category group by score in descending order
-    for cat in grouped:
-        grouped[cat].sort(key=lambda j: int(j.get("score", 0)), reverse=True)
+        if track not in grouped:
+            grouped[track] = {cat: [] for cat in CATEGORY_ORDER}
+        if standard_cat not in grouped[track]:
+            grouped[track][standard_cat] = []
+
+        grouped[track][standard_cat].append(job)
+
+    # Sort each (track, category) group by score descending, then title/company
+    for track in grouped:
+        for cat in grouped[track]:
+            grouped[track][cat].sort(
+                key=lambda j: (
+                    -int(j.get("score", 0) or 0),
+                    str(j.get("title") or "").lower(),
+                    str(j.get("company") or "").lower(),
+                )
+            )
 
     return grouped
 
+
+def count_grouped_jobs(
+    grouped_jobs: Dict[str, Dict[str, List[Dict[str, Any]]]],
+) -> Tuple[int, Dict[str, int]]:
+    """Compute total qualifying jobs and per-track counts."""
+    track_counts: Dict[str, int] = {}
+    total_jobs = 0
+    for track in TRACK_ORDER:
+        cat_map = grouped_jobs.get(track, {})
+        cnt = sum(len(jobs) for jobs in cat_map.values())
+        track_counts[track] = cnt
+        total_jobs += cnt
+    return total_jobs, track_counts
+
+
 def render_email_html(
-    jobs_by_category: Dict[str, List[Dict[str, Any]]],
+    grouped_jobs: Dict[str, Dict[str, List[Dict[str, Any]]]],
     recipient_email: str = RECIPIENT_EMAIL,
     gemini_model: str = GEMINI_MODEL,
+    min_score: int = 7,
 ) -> str:
-    """Render full HTML email string using Jinja2."""
-    total_jobs = sum(len(jobs) for jobs in jobs_by_category.values())
+    """Render full HTML email string using Jinja2 with two-level track -> role grouping."""
+    total_jobs, track_counts = count_grouped_jobs(grouped_jobs)
     date_str = datetime.now().strftime("%B %d, %Y")
 
-    template = Template(HTML_TEMPLATE)
+    template = Template(HTML_TEMPLATE, autoescape=True)
     rendered = template.render(
-        grouped_jobs=jobs_by_category,
+        grouped_jobs=grouped_jobs,
+        tracks=TRACK_ORDER,
         categories=CATEGORY_ORDER,
+        track_counts=track_counts,
         total_jobs=total_jobs,
         recipient_email=recipient_email,
         date_str=date_str,
         gemini_model=gemini_model,
+        min_score=min_score,
     )
     return rendered
 
+
 def render_plaintext_digest(
-    jobs_by_category: Dict[str, List[Dict[str, Any]]],
+    grouped_jobs: Dict[str, Dict[str, List[Dict[str, Any]]]],
     recipient_email: str = RECIPIENT_EMAIL,
 ) -> str:
     """Plain-text alternative for email clients without rich HTML rendering."""
+    total_jobs, track_counts = count_grouped_jobs(grouped_jobs)
     lines = [
         "=" * 70,
         f" JobScout-AI Daily Digest - {datetime.now().strftime('%B %d, %Y')}",
         f" Recipient: {recipient_email}",
+        f" Total: {total_jobs} roles ({track_counts.get('Internships', 0)} Internships | {track_counts.get('Full-Time (FTE)', 0)} Full-Time (FTE))",
         "=" * 70,
         "",
     ]
-    for category in CATEGORY_ORDER:
-        jobs = jobs_by_category.get(category, [])
-        if not jobs:
+
+    if total_jobs == 0:
+        lines.append("No new jobs met the minimum score threshold in this cycle.")
+        return "\n".join(lines)
+
+    for track in TRACK_ORDER:
+        track_total = track_counts.get(track, 0)
+        if track_total == 0:
             continue
-        lines.append(f"\n--- {category.upper()} ({len(jobs)} jobs) ---")
-        for job in jobs:
-            lines.append(f"[{job.get('score')}/10] {job.get('title')} - {job.get('company')}")
-            lines.append(f"  Location: {job.get('location')} | Exp: {job.get('experience_required')}")
-            lines.append(f"  Why it matches: {job.get('match_reason')}")
-            lines.append(f"  Apply: {job.get('url')}\n")
+
+        lines.append(f"\n==================== {track.upper()} ({track_total} roles) ====================")
+        cat_map = grouped_jobs.get(track, {})
+        for category in CATEGORY_ORDER:
+            jobs = cat_map.get(category, [])
+            if not jobs:
+                continue
+            lines.append(f"\n--- {category.upper()} ({len(jobs)} jobs) ---")
+            for job in jobs:
+                lines.append(f"[{job.get('score')}/10] {job.get('title') or 'Untitled Role'} - {job.get('company') or 'Unknown'}")
+                lines.append(f"  Location: {job.get('location') or 'India / Remote'} | Exp: {job.get('experience_required') or 'Entry-Level'}")
+                lines.append(f"  Why it matches: {job.get('match_reason') or ''}")
+                lines.append(f"  Apply: {job.get('url') or 'N/A'}\n")
 
     return "\n".join(lines)
 
@@ -446,9 +567,9 @@ def send_digest_email(
     Build and dispatch the daily job digest email via Gmail SMTP.
     """
     grouped_jobs = group_and_sort_jobs(jobs, min_score=min_score)
-    total_matches = sum(len(j) for j in grouped_jobs.values())
+    total_matches, track_counts = count_grouped_jobs(grouped_jobs)
 
-    html_content = render_email_html(grouped_jobs, recipient_email)
+    html_content = render_email_html(grouped_jobs, recipient_email, min_score=min_score)
     text_content = render_plaintext_digest(grouped_jobs, recipient_email)
 
     subject = f"🎯 JobScout Daily Digest: {total_matches} New High-Match Roles (Score ≥ {min_score})"
@@ -460,7 +581,11 @@ def send_digest_email(
         print(f"From:    {sender_email or '[NOT CONFIGURED]'}")
         print(f"To:      {recipient_email}")
         print(f"Subject: {subject}")
-        print(f"Matches: {total_matches} roles across {len(grouped_jobs)} categories")
+        print(
+            f"Matches: {total_matches} roles "
+            f"(Internships: {track_counts.get('Internships', 0)} | "
+            f"Full-Time (FTE): {track_counts.get('Full-Time (FTE)', 0)})"
+        )
         print("-" * 70)
         print(text_content[:800] + ("..." if len(text_content) > 800 else ""))
         print("=" * 70)

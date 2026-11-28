@@ -158,6 +158,7 @@ def run_pipeline(
                 "score": score_res.score,
                 "role_category": score_res.role_category,
                 "experience_required": score_res.experience_required,
+                "employment_type": job.get("employment_type", ""),
                 "match_reason": score_res.match_reason,
                 "url": url,
             })

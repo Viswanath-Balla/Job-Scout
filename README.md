@@ -381,7 +381,7 @@ JobScout-AI is configured to run automatically in the cloud every day via GitHub
 ### Workflow Details
 
 The workflow is defined in `.github/workflows/daily_jobs.yml`:
-- **⏰ Schedule**: Runs automatically at `03:30 UTC` daily (**9:00 AM IST**).
+- **⏰ Schedule**: Runs automatically at `15:30 UTC` daily (**9:00 PM IST**).
 - **🔘 Manual Trigger**: Supports on-demand execution via `workflow_dispatch`.
 - **💻 Environment**: Runs on `ubuntu-latest` with Python 3.11 (`actions/checkout@v6` and `actions/setup-python@v6`).
 - **💾 Database Persistence**: After running `python main.py --send-email`, the workflow checks if `seen_jobs.db` was modified. If new jobs were scored, it automatically commits and pushes the updated SQLite database back to the repo with commit message `chore(db): update seen_jobs.db [skip ci]`.
