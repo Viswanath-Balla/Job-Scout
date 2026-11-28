@@ -1,8 +1,41 @@
 import re
 import sqlite3
+from urllib.parse import urlparse, urlunparse
 from pathlib import Path
-from typing import Optional, Dict, Any, List
+from typing import Optional, Dict, Any, List, Tuple
 from config import DB_PATH
+
+def normalize_url(url: Optional[str]) -> str:
+    """
+    Normalize URL for reliable deduplication:
+    - Strip leading/trailing whitespace
+    - Lowercase scheme, domain/host, and path
+    - Strip query strings (?...) and fragments (#...)
+    - Strip trailing slash from path (unless path is root '/')
+    """
+    if not url:
+        return ""
+    u = url.strip()
+    if not u:
+        return ""
+
+    parsed = urlparse(u)
+    if not parsed.scheme and not parsed.netloc:
+        # e.g. relative URL or urn:job:...
+        clean = u.split("?")[0].split("#")[0].strip().lower()
+        return clean.rstrip("/") if clean != "/" else "/"
+
+    clean_scheme = parsed.scheme.lower()
+    clean_netloc = parsed.netloc.lower()
+    clean_path = parsed.path.rstrip("/") if parsed.path != "/" else "/"
+    normalized = urlunparse((clean_scheme, clean_netloc, clean_path, "", "", ""))
+    return normalized.lower().strip()
+
+def normalize_title_company(title: Optional[str], company: Optional[str]) -> Tuple[str, str]:
+    """Normalize (title, company) keys by lowercasing and stripping extra whitespace."""
+    norm_title = re.sub(r"\s+", " ", (title or "").strip().lower())
+    norm_company = re.sub(r"\s+", " ", (company or "").strip().lower())
+    return norm_title, norm_company
 
 def normalize_text(text: Optional[str]) -> str:
     """Normalize string by lowercasing and stripping non-alphanumeric chars."""
@@ -13,9 +46,10 @@ def normalize_text(text: Optional[str]) -> str:
 
 def compute_job_key(title: str, company: str) -> str:
     """Generate a consistent deduplication key based on normalized title and company."""
-    norm_title = normalize_text(title)
-    norm_company = normalize_text(company)
-    return f"{norm_title}::{norm_company}"
+    norm_title, norm_company = normalize_title_company(title, company)
+    clean_title = re.sub(r"[^a-z0-9]", "", norm_title)
+    clean_company = re.sub(r"[^a-z0-9]", "", norm_company)
+    return f"{clean_title}::{clean_company}"
 
 def init_db(db_path: Path = DB_PATH) -> sqlite3.Connection:
     """Initialize SQLite database with required tables and indexes."""
@@ -60,13 +94,22 @@ def init_db(db_path: Path = DB_PATH) -> sqlite3.Connection:
 
 def is_job_seen(conn: sqlite3.Connection, url: str, title: str, company: str) -> bool:
     """
-    Check if a job has already been seen either by exact URL
+    Check if a job has already been seen either by exact/normalized URL
     or by normalized (title, company) combination.
     """
     cur = conn.cursor()
-    # Check by URL
-    if url:
-        cur.execute("SELECT 1 FROM seen_jobs WHERE url = ? LIMIT 1;", (url.strip(),))
+
+    # Check by normalized URL and raw URL
+    norm_url = normalize_url(url)
+    raw_url = url.strip() if url else ""
+
+    if norm_url:
+        cur.execute("SELECT 1 FROM seen_jobs WHERE url = ? LIMIT 1;", (norm_url,))
+        if cur.fetchone():
+            return True
+
+    if raw_url and raw_url != norm_url:
+        cur.execute("SELECT 1 FROM seen_jobs WHERE url = ? LIMIT 1;", (raw_url,))
         if cur.fetchone():
             return True
 
@@ -89,14 +132,14 @@ def mark_job_seen(
 ) -> bool:
     """Record a job in seen_jobs. Returns True if inserted, False if already exists."""
     key = compute_job_key(title, company)
-    cleaned_url = url.strip() if url else f"urn:job:{key}"
+    norm_url = normalize_url(url)
+    cleaned_url = norm_url if norm_url else (url.strip() if url else f"urn:job:{key}")
     try:
         with conn:
             conn.execute(
                 """
-                INSERT INTO seen_jobs (job_key, url, title, company, location, source)
-                VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(url) DO NOTHING;
+                INSERT OR IGNORE INTO seen_jobs (job_key, url, title, company, location, source)
+                VALUES (?, ?, ?, ?, ?, ?);
                 """,
                 (key, cleaned_url, title, company, location, source),
             )
@@ -111,7 +154,8 @@ def save_scored_job(
 ) -> bool:
     """Save scored job results into scored_jobs table."""
     key = compute_job_key(job.get("title", ""), job.get("company", ""))
-    url = job.get("url", "").strip() or f"urn:job:{key}"
+    norm_url = normalize_url(job.get("url", ""))
+    url = norm_url if norm_url else (job.get("url", "").strip() or f"urn:job:{key}")
     description = job.get("description", "")
     snippet = description[:400] if description else ""
 

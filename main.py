@@ -11,7 +11,7 @@ from db import (
     get_top_scored_jobs,
     get_stats,
 )
-from fetcher import fetch_and_filter_all_jobs
+from fetcher import fetch_and_filter_all_jobs, is_internship_role
 from scorer import (
     extract_resume_text,
     score_jobs_in_batches,
@@ -103,12 +103,10 @@ def run_pipeline(
     else:
         candidates = fetch_and_filter_all_jobs()
 
-    if limit > 0:
-        candidates = candidates[:limit]
-
     print(f"\n[Pipeline] Found {len(candidates)} candidate jobs matching location and seniority filters.")
 
     # 4. Deduplication & Batched Scoring
+    # Filter seen jobs first before applying --limit so seen postings don't waste limit capacity
     unseen_candidates = []
     skipped_count = 0
 
@@ -122,7 +120,11 @@ def run_pipeline(
             continue
         unseen_candidates.append(job)
 
-    print(f"\n[Pipeline] Unseen candidates to evaluate: {len(unseen_candidates)} | Already seen in DB (skipped): {skipped_count}")
+    print(f"\n[Pipeline] Candidates after DB deduplication: {len(unseen_candidates)} unseen | {skipped_count} already seen in DB (skipped)")
+
+    if limit > 0 and len(unseen_candidates) > limit:
+        print(f"[Pipeline] Applying --limit {limit}: evaluating first {limit} of {len(unseen_candidates)} unseen candidates.")
+        unseen_candidates = unseen_candidates[:limit]
 
     scored_pairs, batch_stats = score_jobs_in_batches(
         unseen_candidates,
@@ -161,16 +163,21 @@ def run_pipeline(
             })
 
     # 5. Summary & Batching Diagnostics Report
+    eval_interns = sum(1 for j in unseen_candidates if is_internship_role(j.get("title", ""), j.get("description", "")))
+    eval_ftes = len(unseen_candidates) - eval_interns
+    match_interns = sum(1 for m in top_matches if is_internship_role(m.get("title", ""), ""))
+    match_ftes = len(top_matches) - match_interns
+
     print("\n" + "=" * 70)
     print(" Pipeline Run Summary")
-    print(f" Total Unseen Candidates: {batch_stats['total_candidates']} | Already Seen (Skipped): {skipped_count}")
+    print(f" Total Unseen Candidates: {batch_stats['total_candidates']} (FTE: {eval_ftes} | Intern: {eval_interns}) | Already Seen (Skipped): {skipped_count}")
     print(f" Batches Sent (size=5):   {batch_stats['batches_sent']} | Total Gemini API Calls Used: {batch_stats['api_calls_used']}")
     print(f" Single-Job Fallbacks:    {len(batch_stats['single_fallback_jobs'])} | Heuristic Fallbacks: {len(batch_stats['heuristic_fallback_jobs'])}")
     if batch_stats["single_fallback_jobs"]:
         print(f"   -> Single Fallback Jobs:    {', '.join(batch_stats['single_fallback_jobs'])}")
     if batch_stats["heuristic_fallback_jobs"]:
         print(f"   -> Heuristic Fallback Jobs: {', '.join(batch_stats['heuristic_fallback_jobs'])}")
-    print(f" Matches (Score >= {min_score}):   {len(top_matches)}")
+    print(f" Matches (Score >= {min_score}):   {len(top_matches)} (FTE: {match_ftes} | Intern: {match_interns})")
     print("=" * 70)
 
     if top_matches:

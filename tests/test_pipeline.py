@@ -3,7 +3,16 @@ import tempfile
 from pathlib import Path
 
 from config import ROLE_CLUSTERS
-from db import init_db, is_job_seen, mark_job_seen, save_scored_job, get_top_scored_jobs
+from db import (
+    init_db,
+    is_job_seen,
+    mark_job_seen,
+    save_scored_job,
+    get_top_scored_jobs,
+    normalize_url,
+    normalize_title_company,
+    compute_job_key,
+)
 from fetcher import (
     JobPosting,
     is_valid_seniority,
@@ -11,6 +20,8 @@ from fetcher import (
     is_non_target_role,
     matches_target_cluster,
     clean_html,
+    is_internship_role,
+    interleave_candidates_by_track,
 )
 from scorer import (
     JobScoreOutput,
@@ -61,7 +72,7 @@ class TestJobScoutPipeline(unittest.TestCase):
         self.assertEqual(clean, "Senior & Junior Python Dev")
 
     def test_database_deduplication(self):
-        url = "https://example.com/jobs/101"
+        url = "https://example.com/jobs/101?utm_source=feed&ref=tracker#section"
         title = "Junior Python Developer"
         company = "TechCorp India"
 
@@ -71,11 +82,31 @@ class TestJobScoutPipeline(unittest.TestCase):
         # Mark seen
         mark_job_seen(self.conn, url, title, company, "Hyderabad", "JSearch")
 
-        # Seen by exact URL
-        self.assertTrue(is_job_seen(self.conn, url, "Different Title", "OtherCo"))
+        # Seen by clean normalized URL (query params and fragments stripped)
+        self.assertTrue(is_job_seen(self.conn, "https://example.com/jobs/101", "Different Title", "OtherCo"))
 
-        # Seen by (title, company) even with different URL
-        self.assertTrue(is_job_seen(self.conn, "https://other.com/101", title, company))
+        # Seen by URL with different query parameters and different casing
+        self.assertTrue(is_job_seen(self.conn, "HTTPS://EXAMPLE.COM/jobs/101/?new_param=123", "Other", "Co"))
+
+        # Seen by (title, company) even with different URL and extra internal whitespace
+        self.assertTrue(is_job_seen(self.conn, "https://other.com/different-id", "  junior   python   developer ", " techcorp   india  "))
+
+    def test_normalize_url_and_keys(self):
+        raw_url = "  HTTPS://EXAMPLE.COM/Jobs/Backend-101/?utm_source=rapidapi&session=xyz#apply  "
+        clean_url = normalize_url(raw_url)
+        self.assertEqual(clean_url, "https://example.com/jobs/backend-101")
+
+        self.assertEqual(normalize_url(""), "")
+        self.assertEqual(normalize_url(None), "")
+        self.assertEqual(normalize_url("https://example.com/"), "https://example.com/")
+
+        norm_title, norm_company = normalize_title_company("  Junior   AI Engineer  ", "  NextGen   AI  ")
+        self.assertEqual(norm_title, "junior ai engineer")
+        self.assertEqual(norm_company, "nextgen ai")
+
+        key1 = compute_job_key("Junior AI Engineer", "NextGen AI")
+        key2 = compute_job_key("  junior   ai engineer  ", "nextgen   ai")
+        self.assertEqual(key1, key2)
 
     def test_database_scoring_save(self):
         job = {
@@ -258,6 +289,118 @@ class TestJobScoutPipeline(unittest.TestCase):
         # Cleanup
         del os.environ["RESUME_TEXT"]
         config.RESUME_TEXT = ""
+
+    def test_seniority_allows_entry_ranges(self):
+        # Explicit entry-level ranges starting at 0 or 'up to 3' must pass
+        allowed = [
+            ("Junior Software Engineer", "0-3 years of experience in Python and SQL"),
+            ("Associate Data Analyst", "Experience: 0 to 3 yrs in analytics"),
+            ("Backend Developer", "Up to 3 years experience with FastAPI"),
+        ]
+        for title, desc in allowed:
+            valid, reason = is_valid_seniority(title, desc)
+            self.assertTrue(valid, f"Expected '{title}' ({desc}) to pass, got: {reason}")
+
+        # True 3+ year requirements must still be rejected
+        disallowed = [
+            ("Software Engineer", "3-5 years of experience required"),
+            ("Backend Engineer", "Requires 3+ years in Python"),
+            ("Data Engineer", "Minimum 5 years of experience"),
+        ]
+        for title, desc in disallowed:
+            valid, _ = is_valid_seniority(title, desc)
+            self.assertFalse(valid, f"Expected '{title}' ({desc}) to be rejected")
+
+    def test_heuristic_fte_and_intern_parity(self):
+        fte_roles = [
+            {
+                "title": "Software Engineer",
+                "company": "FinTech Co",
+                "location": "Bengaluru",
+                "description": "0-1 years experience. Build APIs with Python, FastAPI, and SQL.",
+            },
+            {
+                "title": "SDE-1",
+                "company": "CloudCo",
+                "location": "Hyderabad",
+                "description": "Freshers and 2027 graduates welcome. Python, SQL, AWS S3.",
+            },
+            {
+                "title": "Graduate Engineer Trainee (GET)",
+                "company": "DataSystems",
+                "location": "Pune",
+                "description": "Python, SQL, and machine learning fundamentals.",
+            },
+        ]
+        for role in fte_roles:
+            res = heuristic_score_job(role)
+            self.assertGreaterEqual(
+                res.score,
+                7,
+                f"Expected FTE role '{role['title']}' to score >= 7, got {res.score}",
+            )
+
+        intern_role = {
+            "title": "Python Backend Intern",
+            "company": "FinTech Co",
+            "location": "Bengaluru",
+            "description": "Internship. Build APIs with Python, FastAPI, and SQL.",
+        }
+        intern_res = heuristic_score_job(intern_role)
+        self.assertGreaterEqual(intern_res.score, 7)
+
+    def test_interleave_candidates_by_track(self):
+        interns = [
+            {"title": f"ML Intern #{i}", "description": "Internship"}
+            for i in range(6)
+        ]
+        ftes = [
+            {"title": f"Junior AI Engineer #{i}", "description": "0-1 years experience"}
+            for i in range(4)
+        ]
+        # Even when all interns come first, interleaving keeps both tracks in top N
+        combined = interns + ftes
+        balanced = interleave_candidates_by_track(combined)[:6]
+        intern_count = sum(1 for j in balanced if is_internship_role(j["title"], j["description"]))
+        fte_count = len(balanced) - intern_count
+        self.assertEqual(intern_count, 3)
+        self.assertEqual(fte_count, 3)
+
+    def test_batch_scoring_skips_redundant_single_calls_on_full_batch_failure(self):
+        from unittest.mock import patch, MagicMock
+
+        jobs = [
+            {
+                "title": f"Junior Python Developer #{i}",
+                "company": f"Corp {i}",
+                "location": "Bengaluru",
+                "description": "Entry-level Python and FastAPI.",
+                "url": f"https://example.com/job-{i}",
+                "source": "Test",
+            }
+            for i in range(6)
+        ]
+
+        mock_client = MagicMock()
+        mock_client.models.generate_content.side_effect = Exception(
+            "429 RESOURCE_EXHAUSTED: GenerateRequestsPerDayPerProjectPerModel-FreeTier"
+        )
+
+        with patch("google.genai.Client", return_value=mock_client):
+            pairs, stats = score_jobs_in_batches(
+                jobs,
+                resume_text="Python FastAPI",
+                batch_size=5,
+                api_key="fake-key",
+                model_name="gemini-test-primary",
+            )
+
+        self.assertEqual(len(pairs), 6)
+        # Should NOT have fallen back to 5x per-job Gemini calls
+        self.assertEqual(stats["single_fallback_jobs"], [])
+        self.assertEqual(len(stats["heuristic_fallback_jobs"]), 6)
+        # Batch 2 should short-circuit with 0 API calls once all models are exhausted in Batch 1
+        self.assertEqual(stats["batches_sent"], 1)
 
 if __name__ == "__main__":
     unittest.main()

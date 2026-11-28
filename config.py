@@ -259,15 +259,14 @@ TARGET_OVERRIDE_KEYWORDS = [
     "software",
 ]
 
-# Focused JSearch queries covering the 4 clusters across target hubs
-# 6 daily queries * 30 days = 180 calls/month (under 185 calls/month)
+# Focused JSearch queries covering both entry-level FTEs and internships across the 4 clusters
+# 5 daily queries * 30 days = 150 calls/month (safely inside 200 calls/month free quota)
 JSEARCH_QUERIES = [
-    "AI ML GenAI engineer intern fresher Hyderabad Bengaluru",
-    "Python FastAPI backend developer SDE 1 junior India",
-    "Data scientist data analyst intern fresher Pune Mumbai Chennai",
-    "Software engineer trainee GET fresher Hyderabad Bengaluru",
-    "Data engineer cloud developer junior fresher India",
-    "Machine learning AI developer remote India intern",
+    "AI ML GenAI engineer junior associate fresher India",
+    "Python FastAPI backend software engineer trainee GET India",
+    "Data scientist data analyst data engineer junior fresher India",
+    "AI ML data science software engineer intern India",
+    "Python backend AI developer intern fresher remote India",
 ]
 
 # Candidate Profile Defaults

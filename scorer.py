@@ -178,10 +178,12 @@ def heuristic_score_job(job: Dict[str, Any]) -> JobScoreOutput:
     )
 
     experience = "0-2 yrs / Entry-level"
-    if re.search(r"\b(?:intern|internship)\b", full_text):
+    if re.search(r"\b(?:intern|internship)\b", title):
         experience = "Internship"
-    elif re.search(r"\b(?:fresher|trainee|get)\b", full_text):
+    elif re.search(r"\b(?:fresher|freshers|trainee|graduate engineer trainee|get)\b", full_text):
         experience = "Fresher (0 yrs)"
+    elif re.search(r"\b(?:intern|internship)\b", desc):
+        experience = "Internship"
 
     if not has_tech_keyword:
         return JobScoreOutput(
@@ -192,9 +194,9 @@ def heuristic_score_job(job: Dict[str, Any]) -> JobScoreOutput:
         )
 
     score = 4 + min(len(matched_skills), 3)
-    if re.search(r"\b(?:intern|internship)\b", title):
-        score += 2
-    elif re.search(r"\b(?:fresher|graduate|junior|associate|trainee)\b", title):
+    entry_title_pat = r"\b(?:intern|internship|fresher|freshers|graduate|junior|jr\.?|associate|trainee|get|sde[-\s]?1|sde\s+i|entry[-\s]?level)\b"
+    entry_desc_pat = r"\b(?:intern|internship|fresher|freshers|graduate|junior|associate|trainee|entry[-\s]?level|0\s*(?:-|to)\s*[1-3]\s*(?:years?|yrs?)|up\s+to\s+[1-3]\s*(?:years?|yrs?)|2026|2027)\b"
+    if re.search(entry_title_pat, title) or re.search(entry_desc_pat, desc):
         score += 2
     if any(k in matched_skills for k in ["python", "fastapi"]):
         score += 1
@@ -324,10 +326,13 @@ def _call_gemini_with_retries(
 
 def _build_candidate_header(resume_text: str) -> str:
     return (
-        f"You are an expert technical recruiter evaluating job matches for an undergraduate student:\n"
+        f"You are an expert technical recruiter evaluating job matches for an early-career candidate:\n"
         f"- Profile: {CANDIDATE_PROFILE['education']}\n"
         f"- Core Skills: {', '.join(CANDIDATE_PROFILE['skills'])}\n"
-        f"- Timeline / Priority: Graduating in 2027. Strictly prioritizes internships, off-campus fresher drives, and entry-level positions (0-2 years of experience).\n\n"
+        f"- Target Roles: BOTH internships AND full-time (FTE) fresher/entry-level positions "
+        f"(0-2 years experience: Junior, Associate, Graduate Engineer Trainee / GET, SDE-1, Trainee, Analyst).\n"
+        f"- Scoring Parity: Treat fresher/entry-level FTE roles and internships on EQUAL footing. "
+        f"Do NOT penalize full-time fresher/entry-level roles.\n\n"
         f"Resume Content:\n\"\"\"\n{resume_text[:2500]}\n\"\"\"\n"
     )
 
@@ -375,8 +380,8 @@ def score_job_with_gemini_tracked(
         f"- Source: {job.get('source', 'N/A')}\n"
         f"- Description:\n\"\"\"\n{trimmed_desc}\n\"\"\"\n\n"
         f"Evaluation Instructions:\n"
-        f"1. Score from 1 to 10 (9-10: Perfect fit intern/fresher in Python/FastAPI/AI/ML/Data; "
-        f"7-8: Strong entry-level SWE/GET/Data Analyst; 4-6: Moderate; 1-3: Poor fit / 3+ yrs / non-tech).\n"
+        f"1. Score from 1 to 10 (9-10: Strong fit Internship OR Fresher/Entry-Level FTE in Python/FastAPI/AI/ML/Data/Cloud; "
+        f"7-8: Good entry-level SWE/GET/SDE-1/Associate/Data Analyst/Intern; 4-6: Moderate; 1-3: Poor fit / 3+ yrs / non-tech).\n"
         f"2. Categorize into: 'AI / ML / GenAI', 'Data Science & Analytics', 'Backend / Python / SWE', 'Data & Cloud', or 'Other'.\n"
         f"3. State identified experience_required (e.g., 'Internship', 'Fresher / 0 yrs', '0-2 yrs').\n"
         f"4. Write exactly one concise sentence in match_reason explaining fit or mismatch."
@@ -431,11 +436,22 @@ def score_jobs_in_batches(
     from google import genai
     client = genai.Client(api_key=key)
     exhausted_models: set = set()
+    all_models = [model_name] + [m for m in GEMINI_FALLBACK_MODELS if m != model_name]
 
     results_by_idx: Dict[int, JobScoreOutput] = {}
 
     for start in range(0, len(jobs), batch_size):
         chunk = jobs[start : start + batch_size]
+
+        # Skip API calls completely if all configured models are already exhausted
+        if all(m in exhausted_models for m in all_models):
+            for offset, job in enumerate(chunk):
+                global_idx = start + offset
+                title_label = job.get("title", f"job_{global_idx + 1}")
+                stats["heuristic_fallback_jobs"].append(title_label)
+                results_by_idx[global_idx] = heuristic_score_job(job)
+            continue
+
         stats["batches_sent"] += 1
 
         job_blocks: List[str] = []
@@ -459,9 +475,9 @@ def score_jobs_in_batches(
             f"Evaluate EACH of the following {len(chunk)} job postings independently.\n"
             f"Return a JSON object matching BatchScoreResponse with one item per job_id.\n"
             f"Each item MUST copy the exact `job_id` string (e.g., 'job_1').\n\n"
-            f"Scoring Rubric:\n"
-            f"- 9-10: Perfect fit (Internship or Fresher role focusing on Python, FastAPI, AI/ML/GenAI, SQL, or Data).\n"
-            f"- 7-8: Strong fit (Entry-level SWE, GET, or Data Analyst role with overlapping stack).\n"
+            f"Scoring Rubric (equal footing for Internships and Fresher/Entry-Level FTEs):\n"
+            f"- 9-10: Strong fit (Internship OR Fresher/Junior/Associate/GET/SDE-1 FTE role focusing on Python, FastAPI, AI/ML/GenAI, SQL, or Data).\n"
+            f"- 7-8: Good fit (Entry-level FTE SWE, GET, SDE-1, Data Analyst, or Intern role with overlapping stack).\n"
             f"- 4-6: Moderate fit (General tech role, lacks strong stack overlap or unclear experience).\n"
             f"- 1-3: Poor fit (requires 3+ years experience, senior stack, or non-tech/irrelevant domain).\n"
             f"- role_category must be one of: 'AI / ML / GenAI', 'Data Science & Analytics', 'Backend / Python / SWE', 'Data & Cloud', or 'Other'.\n"
@@ -489,25 +505,33 @@ def score_jobs_in_batches(
                         match_reason=item.match_reason,
                     )
 
+        # If the entire batch call failed across all models, go directly to heuristic fallback
+        # instead of wasting batch_size x single-job Gemini calls.
+        batch_completely_failed = batch_resp is None
+
         # Graceful fallback for any missing/unscored jobs in this batch
         for jid, g_idx in id_to_global_idx.items():
             if g_idx not in results_by_idx:
                 missing_job = jobs[g_idx]
                 title_label = missing_job.get("title", jid)
-                print(f"[Scorer] Missing '{jid}' ({title_label}) in batch response; falling back to single-job scoring.")
-                stats["single_fallback_jobs"].append(title_label)
-                single_res, single_calls, used_heuristic = score_job_with_gemini_tracked(
-                    missing_job,
-                    resume_text,
-                    api_key=key,
-                    model_name=model_name,
-                    client=client,
-                    exhausted_models=exhausted_models,
-                )
-                stats["api_calls_used"] += single_calls
-                if used_heuristic:
+                if batch_completely_failed or all(m in exhausted_models for m in all_models):
                     stats["heuristic_fallback_jobs"].append(title_label)
-                results_by_idx[g_idx] = single_res
+                    results_by_idx[g_idx] = heuristic_score_job(missing_job)
+                else:
+                    print(f"[Scorer] Missing '{jid}' ({title_label}) in batch response; falling back to single-job scoring.")
+                    stats["single_fallback_jobs"].append(title_label)
+                    single_res, single_calls, used_heuristic = score_job_with_gemini_tracked(
+                        missing_job,
+                        resume_text,
+                        api_key=key,
+                        model_name=model_name,
+                        client=client,
+                        exhausted_models=exhausted_models,
+                    )
+                    stats["api_calls_used"] += single_calls
+                    if used_heuristic:
+                        stats["heuristic_fallback_jobs"].append(title_label)
+                    results_by_idx[g_idx] = single_res
 
     ordered_results = [(jobs[idx], results_by_idx[idx]) for idx in range(len(jobs))]
     return ordered_results, stats

@@ -20,6 +20,7 @@ from config import (
     NON_TARGET_TITLE_KEYWORDS,
     TARGET_OVERRIDE_KEYWORDS,
 )
+from db import normalize_url, compute_job_key
 
 class JobPosting(BaseModel):
     """Unified Pydantic model for normalized job postings across all sources."""
@@ -135,7 +136,7 @@ def is_valid_seniority(title: str, description: str = "") -> Tuple[bool, str]:
     """
     Hard-filter only obvious senior/non-entry roles:
     1. Reject Senior/Sr./Lead/Staff/Principal/Architect/Head/Director/VP/Manager titles.
-    2. Reject roles clearly requiring 3+ years of experience.
+    2. Reject roles clearly requiring 3+ years of experience (while allowing 0-3 / up to 3 years).
     All other roles pass through so Gemini evaluates nuanced fit.
     """
     title_lower = title.lower()
@@ -148,14 +149,56 @@ def is_valid_seniority(title: str, description: str = "") -> Tuple[bool, str]:
             return False, f"Disallowed seniority in title ('{excl}')"
 
     # Rule 2: Reject roles explicitly requiring 3+ years experience
+    # Preserve explicit entry-level ranges like '0-3 years', '0 to 3 years', 'up to 3 years'
     full_text = f"{title_lower} {desc_lower}"
+    masked_text = re.sub(
+        r"\b(?:0\s*(?:-|to)\s*[1-3]|up\s+to\s+[1-3])\s*(?:years?|yrs?)\b",
+        "entry_range",
+        full_text,
+    )
     for exp_pat in EXCLUDE_EXP_PATTERNS:
-        match = re.search(exp_pat, full_text)
+        match = re.search(exp_pat, masked_text)
         if match:
             matched_str = match.group(0)
             return False, f"Disallowed experience requirement ({matched_str})"
 
     return True, "Passed hard seniority filter"
+
+
+def is_internship_role(title: str, description: str = "") -> bool:
+    """Return True if the posting is primarily an internship role."""
+    title_lower = (title or "").lower()
+    if re.search(r"\b(?:intern|internship|interns)\b", title_lower):
+        return True
+    desc_prefix = (description or "")[:300].lower()
+    if re.search(r"\b(?:internship opportunity|summer intern|winter intern)\b", desc_prefix):
+        return True
+    return False
+
+
+def interleave_candidates_by_track(jobs: List[Any]) -> List[Any]:
+    """
+    Round-robin interleave FTE and Internship candidates so neither track
+    crowds the other out when --limit is applied.
+    """
+    fte_jobs: List[Any] = []
+    intern_jobs: List[Any] = []
+    for job in jobs:
+        title = job.title if hasattr(job, "title") else job.get("title", "")
+        desc = job.description if hasattr(job, "description") else job.get("description", "")
+        if is_internship_role(title, desc):
+            intern_jobs.append(job)
+        else:
+            fte_jobs.append(job)
+
+    balanced: List[Any] = []
+    max_len = max(len(fte_jobs), len(intern_jobs))
+    for i in range(max_len):
+        if i < len(fte_jobs):
+            balanced.append(fte_jobs[i])
+        if i < len(intern_jobs):
+            balanced.append(intern_jobs[i])
+    return balanced
 
 def is_non_target_role(title: str) -> Tuple[bool, str]:
     """
@@ -207,7 +250,7 @@ def fetch_jsearch_jobs(
             params = {
                 "query": query,
                 "page": "1",
-                "num_pages": "2",
+                "num_pages": "1",
                 "country": "in",
                 "date_posted": date_posted,
             }
@@ -558,20 +601,32 @@ def fetch_and_filter_all_jobs() -> List[JobPosting]:
 
     # In-memory deduplication and hard filtering
     filtered_jobs: List[JobPosting] = []
-    seen_keys = set()
+    seen_urls = set()
+    seen_job_keys = set()
     rejection_reasons: Dict[str, int] = {}
 
     def record_rejection(reason: str) -> None:
         rejection_reasons[reason] = rejection_reasons.get(reason, 0) + 1
 
     for job in raw_jobs:
-        # Check in-memory duplication
-        key = f"{job.title.lower()}::{job.company.lower()}"
-        if job.apply_url in seen_keys or key in seen_keys:
+        # Check in-memory duplication using normalized URL and (title, company) keys
+        norm_url = normalize_url(job.apply_url)
+        job_key = compute_job_key(job.title, job.company)
+
+        is_duplicate = False
+        if norm_url and norm_url in seen_urls:
+            is_duplicate = True
+        elif job_key and job_key != "::" and job_key in seen_job_keys:
+            is_duplicate = True
+
+        if is_duplicate:
             record_rejection("Duplicate (in-memory)")
             continue
-        seen_keys.add(job.apply_url)
-        seen_keys.add(key)
+
+        if norm_url:
+            seen_urls.add(norm_url)
+        if job_key and job_key != "::":
+            seen_job_keys.add(job_key)
 
         # 1. Location validation (allows empty, Remote, Worldwide, India, target cities)
         if not is_valid_location(job.location):
@@ -595,6 +650,10 @@ def fetch_and_filter_all_jobs() -> List[JobPosting]:
         job.inferred_cluster = cluster_name or "General / Unclassified"
         filtered_jobs.append(job)
 
+    balanced_jobs = interleave_candidates_by_track(filtered_jobs)
+    fte_cnt = sum(1 for j in balanced_jobs if not is_internship_role(j.title, j.description))
+    intern_cnt = len(balanced_jobs) - fte_cnt
+
     print("\n[Fetcher Diagnostic] Pre-Filter Rejection Breakdown:")
     if rejection_reasons:
         for reason, cnt in sorted(rejection_reasons.items(), key=lambda x: x[1], reverse=True):
@@ -602,5 +661,8 @@ def fetch_and_filter_all_jobs() -> List[JobPosting]:
     else:
         print("  - None (0 postings rejected)")
 
-    print(f"\n[Fetcher] Postings passing to Gemini scorer: {len(filtered_jobs)}")
-    return filtered_jobs
+    print(
+        f"\n[Fetcher] Postings passing to Gemini scorer: {len(balanced_jobs)} "
+        f"(Fresher/FTE: {fte_cnt} | Internships: {intern_cnt})"
+    )
+    return balanced_jobs
