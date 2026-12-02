@@ -226,6 +226,20 @@ def heuristic_score_job(job: Dict[str, Any]) -> JobScoreOutput:
     )
 
 
+GEMINI_REQUEST_TIMEOUT_MS = 60_000  # 60 seconds per Gemini HTTP request
+
+
+def _create_gemini_client(api_key: str) -> Any:
+    """Instantiate google-genai Client with an explicit HTTP request timeout."""
+    from google import genai
+    from google.genai import types
+
+    return genai.Client(
+        api_key=api_key,
+        http_options=types.HttpOptions(timeout=GEMINI_REQUEST_TIMEOUT_MS),
+    )
+
+
 def _classify_gemini_error(err: Exception) -> str:
     """
     Classify error as:
@@ -234,6 +248,8 @@ def _classify_gemini_error(err: Exception) -> str:
     - 'transient': 503/500/504/UNAVAILABLE/HIGH DEMAND/TIMEOUT
     - 'fatal': non-retryable error (e.g. 404/400/auth)
     """
+    if isinstance(err, TimeoutError):
+        return "transient"
     msg = str(err).upper()
     if "429" in msg or "RESOURCE_EXHAUSTED" in msg:
         if "PERDAY" in msg or "REQUESTS PER DAY" in msg:
@@ -244,7 +260,7 @@ def _classify_gemini_error(err: Exception) -> str:
         if re.search(r"RETRY IN \d+H", msg):
             return "daily_quota"
         return "rate_limit"
-    if any(t in msg for t in ["503", "500", "504", "UNAVAILABLE", "HIGH DEMAND", "TIMEOUT"]):
+    if any(t in msg for t in ["503", "500", "504", "UNAVAILABLE", "HIGH DEMAND", "TIMEOUT", "TIMED OUT", "READTIMEOUT", "CONNECTTIMEOUT"]):
         return "transient"
     return "fatal"
 
@@ -255,6 +271,7 @@ def _call_gemini_with_retries(
     response_schema: Any,
     model_name: str = GEMINI_MODEL,
     exhausted_models: Optional[set] = None,
+    context_label: str = "Scoring",
 ) -> Tuple[Optional[Any], int]:
     """
     Execute synchronous client.models.generate_content with quota-safe retries:
@@ -277,6 +294,7 @@ def _call_gemini_with_retries(
 
         while True:
             api_calls_used += 1
+            print(f"[Scorer] {context_label}: calling {current_model}...", flush=True)
             try:
                 response = client.models.generate_content(
                     model=current_model,
@@ -288,9 +306,12 @@ def _call_gemini_with_retries(
                     ),
                 )
                 if response.parsed:
+                    print(f"[Scorer] {context_label}: completed on {current_model}.", flush=True)
                     return response.parsed, api_calls_used
                 if response.text:
+                    print(f"[Scorer] {context_label}: completed on {current_model} (text JSON).", flush=True)
                     return response_schema.model_validate_json(response.text), api_calls_used
+                print(f"[Scorer] {context_label}: empty response from {current_model}.", flush=True)
                 return None, api_calls_used
 
             except Exception as e:
@@ -300,25 +321,27 @@ def _call_gemini_with_retries(
                         exhausted_models.add(current_model)
                     print(
                         f"[Scorer] Daily quota exhausted on {current_model}; "
-                        f"skipping retries and moving to fallback."
+                        f"skipping retries and moving to fallback.",
+                        flush=True,
                     )
                     break
                 if err_kind == "rate_limit" and rate_retries < 1:
                     rate_retries += 1
-                    print(f"[Scorer] 429 RESOURCE_EXHAUSTED on {current_model}; retrying once in 10s...")
+                    print(f"[Scorer] 429 RESOURCE_EXHAUSTED on {current_model}; retrying once in 10s...", flush=True)
                     time.sleep(10)
                     continue
                 if err_kind == "transient" and transient_retries < 2:
                     delay = 3 if transient_retries == 0 else 8
                     transient_retries += 1
                     print(
-                        f"[Scorer] Transient error on {current_model}; "
-                        f"retrying in {delay}s (attempt {transient_retries}/2)..."
+                        f"[Scorer] Transient/timeout error on {current_model}; "
+                        f"retrying in {delay}s (attempt {transient_retries}/2)...",
+                        flush=True,
                     )
                     time.sleep(delay)
                     continue
 
-                print(f"[Scorer] Gemini call failed on {current_model} ({err_kind}): {e}")
+                print(f"[Scorer] Gemini call failed on {current_model} ({err_kind}): {e}", flush=True)
                 break  # Fall back to secondary model
 
     return None, api_calls_used
@@ -366,8 +389,7 @@ def score_job_with_gemini_tracked(
         return heuristic_score_job(job), 0, True
 
     if client is None:
-        from google import genai
-        client = genai.Client(api_key=key)
+        client = _create_gemini_client(key)
 
     trimmed_desc = trim_job_description(job.get("description", "N/A"), max_chars=1600)
 
@@ -394,11 +416,15 @@ def score_job_with_gemini_tracked(
         JobScoreOutput,
         model_name=model_name,
         exhausted_models=exhausted_models,
+        context_label=f"Single-job ({job.get('title', 'N/A')})",
     )
     if parsed is not None:
         return parsed, calls, False
 
-    print("[Scorer] Falling back to heuristic scoring for single job.")
+    print(
+        f"[Scorer] Falling back to heuristic scoring for single job '{job.get('title', 'N/A')}'.",
+        flush=True,
+    )
     return heuristic_score_job(job), calls, True
 
 
@@ -434,18 +460,23 @@ def score_jobs_in_batches(
             stats["heuristic_fallback_jobs"].append(job.get("title", "Unknown"))
         return scored_pairs, stats
 
-    from google import genai
-    client = genai.Client(api_key=key)
+    client = _create_gemini_client(key)
     exhausted_models: set = set()
     all_models = [model_name] + [m for m in GEMINI_FALLBACK_MODELS if m != model_name]
+    total_batches = (len(jobs) + batch_size - 1) // batch_size
 
     results_by_idx: Dict[int, JobScoreOutput] = {}
 
-    for start in range(0, len(jobs), batch_size):
+    for batch_num, start in enumerate(range(0, len(jobs), batch_size), start=1):
         chunk = jobs[start : start + batch_size]
 
         # Skip API calls completely if all configured models are already exhausted
         if all(m in exhausted_models for m in all_models):
+            print(
+                f"[Scorer] Batch {batch_num}/{total_batches} ({len(chunk)} jobs): "
+                f"all Gemini models exhausted; using heuristic fallback.",
+                flush=True,
+            )
             for offset, job in enumerate(chunk):
                 global_idx = start + offset
                 title_label = job.get("title", f"job_{global_idx + 1}")
@@ -453,6 +484,10 @@ def score_jobs_in_batches(
                 results_by_idx[global_idx] = heuristic_score_job(job)
             continue
 
+        print(
+            f"[Scorer] Starting batch {batch_num}/{total_batches} ({len(chunk)} jobs)...",
+            flush=True,
+        )
         stats["batches_sent"] += 1
 
         job_blocks: List[str] = []
@@ -493,9 +528,11 @@ def score_jobs_in_batches(
             BatchScoreResponse,
             model_name=model_name,
             exhausted_models=exhausted_models,
+            context_label=f"Batch {batch_num}/{total_batches}",
         )
         stats["api_calls_used"] += calls
 
+        batch_matched = 0
         if batch_resp is not None and hasattr(batch_resp, "results"):
             for item in batch_resp.results:
                 if item.job_id in id_to_global_idx:
@@ -506,10 +543,23 @@ def score_jobs_in_batches(
                         experience_required=item.experience_required,
                         match_reason=item.match_reason,
                     )
+                    batch_matched += 1
+
+        print(
+            f"[Scorer] Batch {batch_num}/{total_batches} finished: "
+            f"{batch_matched}/{len(chunk)} scored via Gemini ({calls} API call(s)).",
+            flush=True,
+        )
 
         # If the entire batch call failed across all models, go directly to heuristic fallback
         # instead of wasting batch_size x single-job Gemini calls.
         batch_completely_failed = batch_resp is None
+        if batch_completely_failed:
+            print(
+                f"[Scorer] Batch {batch_num}/{total_batches} failed across all models; "
+                f"falling back to heuristic scoring for {len(chunk)} jobs.",
+                flush=True,
+            )
 
         # Graceful fallback for any missing/unscored jobs in this batch
         for jid, g_idx in id_to_global_idx.items():
@@ -520,7 +570,11 @@ def score_jobs_in_batches(
                     stats["heuristic_fallback_jobs"].append(title_label)
                     results_by_idx[g_idx] = heuristic_score_job(missing_job)
                 else:
-                    print(f"[Scorer] Missing '{jid}' ({title_label}) in batch response; falling back to single-job scoring.")
+                    print(
+                        f"[Scorer] Missing '{jid}' ({title_label}) in batch {batch_num}/{total_batches}; "
+                        f"falling back to single-job scoring.",
+                        flush=True,
+                    )
                     stats["single_fallback_jobs"].append(title_label)
                     single_res, single_calls, used_heuristic = score_job_with_gemini_tracked(
                         missing_job,

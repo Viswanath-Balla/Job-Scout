@@ -2,7 +2,9 @@ import argparse
 import os
 import sys
 import tempfile
+import time
 import webbrowser
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -28,6 +30,10 @@ def generate_live_preview(
     intercept send_digest_email to capture the exact rendered HTML using group_and_sort_jobs()
     and render_email_html(), write it to a temporary HTML file, and optionally open in browser.
     """
+    start_dt = datetime.now()
+    start_ts = time.perf_counter()
+    print(f"[Live Preview] Start time: {start_dt.strftime('%Y-%m-%d %H:%M:%S')}", flush=True)
+
     captured: Dict[str, Optional[str]] = {"html": None}
 
     orig_emailer_send = emailer.send_digest_email
@@ -95,7 +101,14 @@ def generate_live_preview(
             target_path = Path(tmp_file.name)
 
     full_path = target_path.resolve()
-    print(f"\n[Live Preview] Rendered HTML digest written to: {full_path}")
+    end_dt = datetime.now()
+    elapsed = time.perf_counter() - start_ts
+    print(f"\n[Live Preview] Rendered HTML digest written to: {full_path}", flush=True)
+    print(
+        f"[Live Preview] End time:   {end_dt.strftime('%Y-%m-%d %H:%M:%S')} "
+        f"| Time taken: {elapsed:.2f}s",
+        flush=True,
+    )
 
     should_open = (
         open_browser

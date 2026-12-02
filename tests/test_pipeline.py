@@ -35,6 +35,8 @@ from scorer import (
     trim_job_description,
     score_jobs_in_batches,
     _classify_gemini_error,
+    _create_gemini_client,
+    GEMINI_REQUEST_TIMEOUT_MS,
 )
 
 class TestJobScoutPipeline(unittest.TestCase):
@@ -565,6 +567,59 @@ class TestJobScoutPipeline(unittest.TestCase):
         self.assertEqual(len(selected), 2)
         self.assertEqual(selected[0].company, "Google")
         self.assertEqual(selected[1].company, "NVIDIA")
+
+    def test_gemini_client_timeout_and_timeout_fallback(self):
+        from unittest.mock import patch, MagicMock
+
+        # 1. Verify _create_gemini_client passes HttpOptions(timeout=60000)
+        with patch("google.genai.Client") as mock_client_cls:
+            _create_gemini_client("fake-key")
+            mock_client_cls.assert_called_once()
+            _, kwargs = mock_client_cls.call_args
+            self.assertEqual(kwargs["api_key"], "fake-key")
+            self.assertEqual(kwargs["http_options"].timeout, GEMINI_REQUEST_TIMEOUT_MS)
+            self.assertEqual(GEMINI_REQUEST_TIMEOUT_MS, 60_000)
+
+        # 2. Verify TimeoutError / ReadTimeout classify as transient
+        self.assertEqual(_classify_gemini_error(TimeoutError("timed out")), "transient")
+        self.assertEqual(_classify_gemini_error(Exception("httpx.ReadTimeout: timed out")), "transient")
+
+        # 3. Verify timed-out Gemini calls fall back cleanly without dropping candidates
+        jobs = [
+            {
+                "title": "Junior Python Developer",
+                "company": "Acme Tech",
+                "location": "Bengaluru",
+                "description": "Entry-level Python, FastAPI, SQL role.",
+                "url": "https://example.com/py-1",
+                "source": "Test",
+            },
+            {
+                "title": "AI / ML Intern",
+                "company": "NVIDIA",
+                "location": "Hyderabad",
+                "description": "Internship working on Python, LLM, and Gemini.",
+                "url": "https://example.com/nv-1",
+                "source": "Test",
+            },
+        ]
+        mock_client = MagicMock()
+        mock_client.models.generate_content.side_effect = TimeoutError("The read operation timed out")
+
+        with patch("google.genai.Client", return_value=mock_client), patch("scorer.time.sleep"):
+            pairs, stats = score_jobs_in_batches(
+                jobs,
+                resume_text="Python FastAPI Gemini SQL",
+                batch_size=5,
+                api_key="fake-key",
+                model_name="gemini-test-primary",
+            )
+
+        self.assertEqual(len(pairs), 2)
+        self.assertEqual(len(stats["heuristic_fallback_jobs"]), 2)
+        self.assertEqual(stats["single_fallback_jobs"], [])
+        for _, score_out in pairs:
+            self.assertGreaterEqual(score_out.score, 7)
 
 if __name__ == "__main__":
     unittest.main()
