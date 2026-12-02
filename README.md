@@ -84,33 +84,36 @@ JobScout-AI automates the entire job search lifecycle for early-career technolog
 │   • Function: Discards non-tech titles (sales, HR, marketing, telecaller) unless      │
 │     overridden by engineering/data/AI terms.                                           │
 │   • Seniority: Excludes Senior/Lead/Manager/Architect roles and 3+ years reqs;        │
-│     preserves intern, fresher, GET, trainee, SDE-1, and 0-2 yrs roles.                 │
+│     preserves intern, fresher, GET, trainee, SDE-1, and 0-3 yrs entry ranges.        │
+│   • Priority & Balance: Tags PRIORITY_COMPANIES (is_priority) & interleaves FTEs/    │
+│     Internships so neither track crowds the other out under --limit.                 │
 └───────────────────────────────────────────┬────────────────────────────────────────────┘
                                             │
                                             ▼
 ┌────────────────────────────────────────────────────────────────────────────────────────┐
 │                             3. 🗄️ SQLite Deduplication                                 │
-│   • Checks URL, title, and company against seen_jobs.db                                │
-│   • Skips previously evaluated jobs to conserve API quotas and prevent duplicate emails│
+│   • Checks normalized URL & (title, company) keys against seen_jobs.db                 │
+│   • Filters seen jobs BEFORE --limit to conserve API quotas                            │
 └───────────────────────────────────────────┬────────────────────────────────────────────┘
                                             │
                                             ▼
 ┌────────────────────────────────────────────────────────────────────────────────────────┐
 │                     4. 🧠 Resilient Gemini Prompt-Batched Scoring                      │
 │   • Cleans HTML & trims descriptions to ~1,600 chars of high-signal requirements       │
-│   • Batches 5 jobs per Gemini API request using Pydantic structured JSON schemas       │
+│   • Batches 5 jobs per Gemini API request (60s HTTP timeout, live progress logs)       │
 │   • Primary model (e.g. gemini-3.8-flash) ──> Fallbacks (e.g. gemini-3.5-flash)       │
 │     ──> Single-job fallback ──> Offline heuristic scoring                              │
-│   • Fast failover on daily quota exhaustion (429 RESOURCE_EXHAUSTED / PerDay)          │
+│   • Fast failover & short-circuit on daily quota exhaustion (429 / PerDay)             │
 └───────────────────────────────────────────┬────────────────────────────────────────────┘
                                             │
                                             ▼
 ┌────────────────────────────────────────────────────────────────────────────────────────┐
 │                          5. 📬 Digest & Database Persistence                           │
 │   • Records evaluated jobs and scores (1-10) in SQLite (seen_jobs.db)                  │
-│   • Generates responsive HTML + plain-text daily email digest via Gmail SMTP           │
-│   • Categorizes top roles (score >= 7) into 4 clusters:                                │
-│     1) AI / ML / GenAI  2) Data Science & Analytics  3) Backend / SWE  4) Data & Cloud │
+│   • Generates responsive HTML (autoescape=True) + plain-text digest via Gmail SMTP     │
+│   • Partitions qualifying roles (score >= 7) into 3 mutually exclusive sections:       │
+│     1) Priority Companies  2) Internships (Excl. Priority)  3) Full-Time (Excl. Pri.)  │
+│     with 4 role categories inside each & "No positions available" empty states.        │
 └────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -195,6 +198,8 @@ JobScout-AI's resume text extractor (`scorer.extract_resume_text()`) looks for c
 | `SERPAPI_KEY` | No (Optional) | `""` | SerpApi key for Google Jobs searches (leave empty if unused). |
 | `GREENHOUSE_COMPANY_SLUGS` | No | `postman,razorpay,cred,swiggy,groww,atlan` | Comma-separated Greenhouse job board tokens. |
 | `LEVER_COMPANY_SLUGS` | No | `browserstack,hotstar,atlan` | Comma-separated Lever job board tokens. |
+| `PRIORITY_COMPANIES` | No | `Microsoft,Amazon,AWS,Netflix,NVIDIA,Accenture,Deloitte,TCS,Infosys,Google,Visa,Qualcomm,Sanofi` | Comma-separated priority company names/aliases highlighted in their own email section. |
+| `EMAIL_ENABLED` | No | `True` | Kill-switch (`True`/`False`). When `false`, pauses the entire pipeline (no fetching, scoring, DB writes, or emails in non-dry-run runs). |
 | `SENDER_EMAIL` | **Yes** (for email digest) | `""` | Gmail address used to dispatch notifications. |
 | `GMAIL_APP_PASSWORD` | **Yes** (for email digest) | `""` | 16-character Google App Password (not your Gmail login password). |
 | `RECIPIENT_EMAIL` | **Yes** (for email digest) | `""` | Destination email address where digest is delivered. |
@@ -224,8 +229,8 @@ JobScout-AI's resume text extractor (`scorer.extract_resume_text()`) looks for c
 4. In the API documentation or Endpoints tab, copy the value of `X-RapidAPI-Key` and paste it as `RAPIDAPI_KEY` in `.env`.
 5. **Configuring `JSEARCH_DATE_POSTED`**:
    - Accepts: `today`, `3days`, `week`, `month`, or `all`.
-   - Recommended: `"week"` or `"3days"`.
-   - **Monthly Quota Budgeting**: JobScout-AI runs 6 concise queries per pipeline execution. At 1 run per day $\times$ 6 queries = **180 requests/month**, staying safely inside the 200/month free tier. Avoid running full queries multiple times a day or setting `num_pages > 1` on the free tier.
+   - Recommended: `"3days"` (or `"today"`) for daily runs to reduce repeat listings.
+   - **Monthly Quota Budgeting**: JobScout-AI runs 5 concise queries per pipeline execution (`num_pages="1"`, split across 3 `FULLTIME` + 2 `INTERN` queries). At 1 run per day $\times$ 5 queries = **150 requests/month**, staying comfortably inside the 200/month free tier. Avoid running live queries multiple times a day or setting `num_pages > 1` on the free tier.
 
 #### 3. 🔍 SerpApi Google Jobs (`SERPAPI_KEY`) &mdash; Optional
 1. If you wish to query Google Jobs through SerpApi as a secondary source, sign up at [SerpApi](https://serpapi.com/) (includes 100 free searches/month).
@@ -333,11 +338,17 @@ python emailer.py [OPTIONS]
    python emailer.py --dry-run
    ```
 
+4. **Preview a full live pipeline digest in the browser (without writing to `seen_jobs.db` or sending SMTP mail):**
+   ```bash
+   python scripts/preview_live_digest.py --limit 15
+   ```
+   *(Pass `--no-open` or set `OPEN_PREVIEW=0` to write the temporary HTML file without launching a browser.)*
+
 ---
 
 ### Running the Test Suite (`pytest`)
 
-JobScout-AI includes 18 unit tests covering HTML cleaning, resume text extraction, seniority filtering, location rules, non-target role rejection, database deduplication, prompt batch chunking, dynamic email rendering, and Gemini quota error handling.
+JobScout-AI includes 35 unit tests (plus 1 opt-in live preview test skipped unless `RUN_LIVE_PIPELINE_TEST=1`) covering HTML cleaning, resume text extraction, seniority filtering, location rules, non-target role rejection, priority company matching, FTE/Internship slot balancing, database deduplication, prompt batch chunking, 60s Gemini timeout/fallback handling, `EMAIL_ENABLED` gating, and three-section email rendering.
 
 Run tests using pytest in your activated virtual environment:
 
@@ -347,29 +358,7 @@ python -m pytest -v
 
 Expected output:
 ```text
-============================= test session starts ==============================
-collected 18 items
-
-tests/test_emailer.py::TestEmailer::test_group_and_sort_jobs PASSED      [  5%]
-tests/test_emailer.py::TestEmailer::test_render_email_html PASSED        [ 11%]
-tests/test_emailer.py::TestEmailer::test_render_email_html_dynamic_model_and_safe_urls PASSED [ 16%]
-tests/test_emailer.py::TestEmailer::test_verify_smtp_empty_credentials PASSED [ 22%]
-tests/test_pipeline.py::TestJobScoutPipeline::test_classify_gemini_daily_quota_error PASSED [ 27%]
-tests/test_pipeline.py::TestJobScoutPipeline::test_clean_html PASSED     [ 33%]
-tests/test_pipeline.py::TestJobScoutPipeline::test_database_deduplication PASSED [ 38%]
-tests/test_pipeline.py::TestJobScoutPipeline::test_database_scoring_save PASSED [ 44%]
-tests/test_pipeline.py::TestJobScoutPipeline::test_job_posting_model PASSED [ 50%]
-tests/test_pipeline.py::TestJobScoutPipeline::test_location_filter PASSED [ 55%]
-tests/test_pipeline.py::TestJobScoutPipeline::test_non_target_role_filtering_and_heuristic_other PASSED [ 61%]
-tests/test_pipeline.py::TestJobScoutPipeline::test_pydantic_schema_and_heuristic_scorer PASSED [ 66%]
-tests/test_pipeline.py::TestJobScoutPipeline::test_resume_text_secret_fallback PASSED [ 72%]
-tests/test_pipeline.py::TestJobScoutPipeline::test_role_cluster_matching PASSED [ 77%]
-tests/test_pipeline.py::TestJobScoutPipeline::test_score_jobs_in_batches_offline_and_chunking PASSED [ 83%]
-tests/test_pipeline.py::TestJobScoutPipeline::test_seniority_filter_exclusions PASSED [ 88%]
-tests/test_pipeline.py::TestJobScoutPipeline::test_seniority_filter_inclusions PASSED [ 94%]
-tests/test_pipeline.py::TestJobScoutPipeline::test_trim_job_description PASSED [100%]
-
-============================= 18 passed in 1.02s ===============================
+============================= 35 passed, 1 skipped in ~2.2s ==============================
 ```
 
 ---
@@ -407,6 +396,8 @@ To allow GitHub Actions to query APIs and send emails, add your environment vari
 | `GMAIL_APP_PASSWORD` | `abcd efgh ijkl mnop` | 16-character Google App Password. |
 | `RECIPIENT_EMAIL` | `youremail@gmail.com` | Destination inbox for the digest. |
 | `RESUME_TEXT` | `B.Tech CSE (AI & ML) 2027 graduate...` | Plain text resume summary so GitHub Actions can score jobs without needing `resume.pdf`. |
+| `PRIORITY_COMPANIES` | `Microsoft,Amazon,AWS,...` | Optional comma-separated list of priority companies (defaults to built-in list if unset). |
+| `EMAIL_ENABLED` | `true` | Optional kill-switch (`true`/`false`); set to `false` to pause the entire pipeline without removing SMTP secrets. |
 
 > [!WARNING]
 > **Do not include quotation marks (`"` or `'`)** in GitHub Secret values. Paste the raw string directly into the value field. Adding quotes causes the secret to be read with literal quote characters.
@@ -453,7 +444,7 @@ Once secrets and permissions are configured, test the workflow immediately:
 
 2. **📊 Managing JSearch Monthly Free Quota:**
    - RapidAPI's free plan allows **200 requests/month**.
-   - With 6 daily queries $\times$ 30 days = 180 requests/month, the schedule is designed to stay within quota.
+   - With 5 daily queries $\times$ 30 days = 150 requests/month, the schedule stays comfortably within quota.
    - If you trigger manual workflow runs repeatedly or increase queries in `config.py`, monitor your usage at [RapidAPI Developer Dashboard](https://rapidapi.com/developer/dashboard) to avoid hitting request limits.
 
 3. **⏰ GitHub Actions 60-Day Inactivity Rule:**
