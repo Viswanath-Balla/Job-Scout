@@ -377,6 +377,7 @@ def score_job_with_gemini_tracked(
         f"- Title: {job.get('title', 'N/A')}\n"
         f"- Company: {job.get('company', 'N/A')}\n"
         f"- Location: {job.get('location', 'N/A')}\n"
+        f"- Employment Type: {job.get('employment_type') or 'N/A'}\n"
         f"- Source: {job.get('source', 'N/A')}\n"
         f"- Description:\n\"\"\"\n{trimmed_desc}\n\"\"\"\n\n"
         f"Evaluation Instructions:\n"
@@ -466,6 +467,7 @@ def score_jobs_in_batches(
                 f"Title: {job.get('title', 'N/A')}\n"
                 f"Company: {job.get('company', 'N/A')}\n"
                 f"Location: {job.get('location', 'N/A')}\n"
+                f"Employment Type: {job.get('employment_type') or 'N/A'}\n"
                 f"Source: {job.get('source', 'N/A')}\n"
                 f"Description: {trimmed_desc}\n"
             )

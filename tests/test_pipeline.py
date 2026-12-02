@@ -22,6 +22,8 @@ from fetcher import (
     clean_html,
     is_internship_role,
     interleave_candidates_by_track,
+    select_balanced_candidates,
+    fetch_jsearch_jobs,
 )
 from scorer import (
     JobScoreOutput,
@@ -401,6 +403,83 @@ class TestJobScoutPipeline(unittest.TestCase):
         self.assertEqual(len(stats["heuristic_fallback_jobs"]), 6)
         # Batch 2 should short-circuit with 0 API calls once all models are exhausted in Batch 1
         self.assertEqual(stats["batches_sent"], 1)
+
+    def test_jsearch_query_specs_and_fte_params(self):
+        from unittest.mock import patch, MagicMock
+        from config import JSEARCH_QUERY_SPECS
+
+        fulltime_specs = [s for s in JSEARCH_QUERY_SPECS if s.get("employment_types") == "FULLTIME"]
+        self.assertGreaterEqual(len(fulltime_specs), 3)
+        for spec in fulltime_specs:
+            self.assertEqual(spec.get("job_requirements"), "under_3_years_experience,no_experience")
+
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {
+            "data": [
+                {
+                    "job_title": "Associate Python Developer",
+                    "employer_name": "TechNova",
+                    "job_city": "Bengaluru",
+                    "job_country": "India",
+                    "job_is_remote": False,
+                    "job_apply_link": "https://example.com/fte-1",
+                    "job_description": "0-1 yrs Python FastAPI role.",
+                    "job_employment_type": "FULLTIME",
+                }
+            ]
+        }
+        mock_client = MagicMock()
+        mock_client.__enter__.return_value = mock_client
+        mock_client.get.return_value = mock_resp
+
+        with patch("fetcher.RAPIDAPI_KEY", "test-rapid-key"), patch("httpx.Client", return_value=mock_client):
+            jobs = fetch_jsearch_jobs(query_specs=[fulltime_specs[0]])
+
+        self.assertEqual(len(jobs), 1)
+        self.assertEqual(jobs[0].employment_type, "FULLTIME")
+        _, call_kwargs = mock_client.get.call_args
+        self.assertEqual(call_kwargs["params"]["employment_types"], "FULLTIME")
+        self.assertEqual(call_kwargs["params"]["job_requirements"], "under_3_years_experience,no_experience")
+
+    def test_is_internship_role_avoids_fte_false_positives(self):
+        self.assertFalse(
+            is_internship_role(
+                "Associate Software Engineer",
+                "Prior internship experience preferred. Build FastAPI microservices.",
+                employment_type="FULLTIME",
+            )
+        )
+        self.assertFalse(
+            is_internship_role(
+                "Graduate Engineer Trainee",
+                "Candidates with internship background are welcome to apply full-time.",
+                employment_type=None,
+            )
+        )
+        self.assertTrue(
+            is_internship_role(
+                "AI / ML Intern",
+                "Summer internship for 2027 graduates.",
+                employment_type="INTERN",
+            )
+        )
+
+    def test_select_balanced_candidates_reserves_fte_slots(self):
+        interns = [
+            {"title": f"ML Intern #{i}", "description": "Internship", "employment_type": "INTERN"}
+            for i in range(25)
+        ]
+        ftes = [
+            {"title": f"Junior Python Engineer #{i}", "description": "0-1 yrs", "employment_type": "FULLTIME"}
+            for i in range(10)
+        ]
+        selected = select_balanced_candidates(interns + ftes, limit=12)
+        self.assertEqual(len(selected), 12)
+        fte_count = sum(1 for j in selected if not is_internship_role(j["title"], j["description"], j["employment_type"]))
+        intern_count = len(selected) - fte_count
+        self.assertEqual(fte_count, 6)
+        self.assertEqual(intern_count, 6)
 
 if __name__ == "__main__":
     unittest.main()

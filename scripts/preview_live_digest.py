@@ -43,12 +43,14 @@ def generate_live_preview(
         smtp_port: int = emailer.SMTP_PORT,
         min_score: int = min_score,
         dry_run: bool = False,
+        fte_evaluated_count: Optional[int] = None,
     ) -> bool:
         grouped = group_and_sort_jobs(jobs, min_score=min_score)
         captured["html"] = render_email_html(
             grouped,
             recipient_email=recipient_email,
             min_score=min_score,
+            fte_evaluated_count=fte_evaluated_count,
         )
         return True
 

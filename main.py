@@ -11,7 +11,7 @@ from db import (
     get_top_scored_jobs,
     get_stats,
 )
-from fetcher import fetch_and_filter_all_jobs, is_internship_role
+from fetcher import fetch_and_filter_all_jobs, is_internship_role, select_balanced_candidates
 from scorer import (
     extract_resume_text,
     score_jobs_in_batches,
@@ -123,8 +123,8 @@ def run_pipeline(
     print(f"\n[Pipeline] Candidates after DB deduplication: {len(unseen_candidates)} unseen | {skipped_count} already seen in DB (skipped)")
 
     if limit > 0 and len(unseen_candidates) > limit:
-        print(f"[Pipeline] Applying --limit {limit}: evaluating first {limit} of {len(unseen_candidates)} unseen candidates.")
-        unseen_candidates = unseen_candidates[:limit]
+        print(f"[Pipeline] Applying --limit {limit}: selecting balanced FTE/Intern slice from {len(unseen_candidates)} unseen candidates.")
+        unseen_candidates = select_balanced_candidates(unseen_candidates, limit)
 
     scored_pairs, batch_stats = score_jobs_in_batches(
         unseen_candidates,
@@ -164,9 +164,17 @@ def run_pipeline(
             })
 
     # 5. Summary & Batching Diagnostics Report
-    eval_interns = sum(1 for j in unseen_candidates if is_internship_role(j.get("title", ""), j.get("description", "")))
+    eval_interns = sum(
+        1
+        for j in unseen_candidates
+        if is_internship_role(j.get("title", ""), j.get("description", ""), j.get("employment_type"))
+    )
     eval_ftes = len(unseen_candidates) - eval_interns
-    match_interns = sum(1 for m in top_matches if is_internship_role(m.get("title", ""), ""))
+    match_interns = sum(
+        1
+        for m in top_matches
+        if is_internship_role(m.get("title", ""), "", m.get("employment_type"))
+    )
     match_ftes = len(top_matches) - match_interns
 
     print("\n" + "=" * 70)
@@ -202,6 +210,7 @@ def run_pipeline(
             jobs=top_matches,
             min_score=min_score,
             dry_run=dry_run,
+            fte_evaluated_count=eval_ftes,
         )
 
 def main():

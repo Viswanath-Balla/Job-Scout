@@ -261,13 +261,36 @@ TARGET_OVERRIDE_KEYWORDS = [
 
 # Focused JSearch queries covering both entry-level FTEs and internships across the 4 clusters
 # 5 daily queries * 30 days = 150 calls/month (safely inside 200 calls/month free quota)
-JSEARCH_QUERIES = [
-    "AI ML GenAI engineer junior associate fresher India",
-    "Python FastAPI backend software engineer trainee GET India",
-    "Data scientist data analyst data engineer junior fresher India",
-    "AI ML data science software engineer intern India",
-    "Python backend AI developer intern fresher remote India",
+# Dedicated FULLTIME queries pass employment_types="FULLTIME" + under_3_years_experience,no_experience
+JSEARCH_QUERY_SPECS = [
+    {
+        "query": "AI ML GenAI engineer junior associate fresher India",
+        "employment_types": "FULLTIME",
+        "job_requirements": "under_3_years_experience,no_experience",
+    },
+    {
+        "query": "Python FastAPI backend software engineer trainee GET India",
+        "employment_types": "FULLTIME",
+        "job_requirements": "under_3_years_experience,no_experience",
+    },
+    {
+        "query": "Data scientist data analyst data engineer junior fresher India",
+        "employment_types": "FULLTIME",
+        "job_requirements": "under_3_years_experience,no_experience",
+    },
+    {
+        "query": "AI ML data science software engineer intern India",
+        "employment_types": "INTERN",
+        "job_requirements": None,
+    },
+    {
+        "query": "Python backend AI developer intern remote India",
+        "employment_types": "INTERN",
+        "job_requirements": None,
+    },
 ]
+
+JSEARCH_QUERIES = [spec["query"] for spec in JSEARCH_QUERY_SPECS]
 
 # Candidate Profile Defaults
 CANDIDATE_PROFILE = {

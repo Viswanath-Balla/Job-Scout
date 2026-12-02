@@ -283,12 +283,19 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       {% for track in tracks %}
         {% set track_map = grouped_jobs.get(track, {}) %}
         {% set track_total = track_counts.get(track, 0) %}
-        {% if track_total > 0 %}
+        {% if track_total > 0 or (track == 'Full-Time (FTE)' and fte_evaluated_count is not none) %}
           <div class="track-section">
             <div class="track-header {% if track == 'Internships' %}track-header-internships{% else %}track-header-fte{% endif %}">
               <span>{% if track == 'Internships' %}🎓{% else %}💼{% endif %} {{ track }}</span>
               <span class="track-count">{{ track_total }} {{ 'role' if track_total == 1 else 'roles' }}</span>
             </div>
+
+            {% if track_total == 0 %}
+              <div class="empty-notice">
+                0 Full-Time (FTE) roles met the score &ge; {{ min_score }} quality bar today
+                ({{ fte_evaluated_count }} FTE candidates evaluated; lower-scoring or unrelated roles were filtered out).
+              </div>
+            {% endif %}
 
             {% for category in categories %}
               {% set jobs = track_map.get(category, []) %}
@@ -380,14 +387,21 @@ def map_to_standard_category(raw_category: Optional[str]) -> str:
 def classify_employment_type(job: Dict[str, Any]) -> str:
     """
     Classify a job into 'Internships' or 'Full-Time (FTE)' based on
-    employment_type, experience_required, and title.
+    title, employment_type, and experience_required.
+    Explicit FULLTIME employment_type overrides incidental internship mentions.
     """
-    employment_type = str(job.get("employment_type") or "").lower()
-    exp_req = str(job.get("experience_required") or "").lower()
     title = str(job.get("title") or "").lower()
+    if re.search(r"\b(?:intern|internship|interns)\b", title):
+        return "Internships"
 
-    combined = f"{employment_type} {exp_req} {title}"
-    if re.search(r"\b(?:intern|internship|interns)\b", combined):
+    employment_type = str(job.get("employment_type") or "").strip().lower()
+    if employment_type in {"fulltime", "full_time", "full-time", "full time"}:
+        return "Full-Time (FTE)"
+    if re.search(r"\b(?:intern|internship|interns)\b", employment_type):
+        return "Internships"
+
+    exp_req = str(job.get("experience_required") or "").lower()
+    if re.search(r"\b(?:intern|internship|interns)\b", exp_req):
         return "Internships"
 
     return "Full-Time (FTE)"
@@ -458,6 +472,7 @@ def render_email_html(
     recipient_email: str = RECIPIENT_EMAIL,
     gemini_model: str = GEMINI_MODEL,
     min_score: int = 7,
+    fte_evaluated_count: Optional[int] = None,
 ) -> str:
     """Render full HTML email string using Jinja2 with two-level track -> role grouping."""
     total_jobs, track_counts = count_grouped_jobs(grouped_jobs)
@@ -474,6 +489,7 @@ def render_email_html(
         date_str=date_str,
         gemini_model=gemini_model,
         min_score=min_score,
+        fte_evaluated_count=fte_evaluated_count,
     )
     return rendered
 
@@ -481,6 +497,8 @@ def render_email_html(
 def render_plaintext_digest(
     grouped_jobs: Dict[str, Dict[str, List[Dict[str, Any]]]],
     recipient_email: str = RECIPIENT_EMAIL,
+    min_score: int = 7,
+    fte_evaluated_count: Optional[int] = None,
 ) -> str:
     """Plain-text alternative for email clients without rich HTML rendering."""
     total_jobs, track_counts = count_grouped_jobs(grouped_jobs)
@@ -500,6 +518,12 @@ def render_plaintext_digest(
     for track in TRACK_ORDER:
         track_total = track_counts.get(track, 0)
         if track_total == 0:
+            if track == "Full-Time (FTE)" and fte_evaluated_count is not None:
+                lines.append(f"\n==================== {track.upper()} (0 roles) ====================")
+                lines.append(
+                    f"0 Full-Time (FTE) roles met the score >= {min_score} quality bar today "
+                    f"({fte_evaluated_count} FTE candidates evaluated; lower-scoring or unrelated roles were filtered out).\n"
+                )
             continue
 
         lines.append(f"\n==================== {track.upper()} ({track_total} roles) ====================")
@@ -562,6 +586,7 @@ def send_digest_email(
     smtp_port: int = SMTP_PORT,
     min_score: int = 7,
     dry_run: bool = False,
+    fte_evaluated_count: Optional[int] = None,
 ) -> bool:
     """
     Build and dispatch the daily job digest email via Gmail SMTP.
@@ -569,8 +594,18 @@ def send_digest_email(
     grouped_jobs = group_and_sort_jobs(jobs, min_score=min_score)
     total_matches, track_counts = count_grouped_jobs(grouped_jobs)
 
-    html_content = render_email_html(grouped_jobs, recipient_email, min_score=min_score)
-    text_content = render_plaintext_digest(grouped_jobs, recipient_email)
+    html_content = render_email_html(
+        grouped_jobs,
+        recipient_email,
+        min_score=min_score,
+        fte_evaluated_count=fte_evaluated_count,
+    )
+    text_content = render_plaintext_digest(
+        grouped_jobs,
+        recipient_email,
+        min_score=min_score,
+        fte_evaluated_count=fte_evaluated_count,
+    )
 
     subject = f"🎯 JobScout Daily Digest: {total_matches} New High-Match Roles (Score ≥ {min_score})"
 

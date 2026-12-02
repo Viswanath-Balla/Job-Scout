@@ -36,6 +36,11 @@ class TestEmailer(unittest.TestCase):
             {"title": "Graduate Engineer Trainee (GET)", "experience_required": "0-1 yr"},
             {"title": "Junior Python Developer", "experience_required": "0-2 yrs"},
             {"title": "SDE-1", "experience_required": "Fresher", "employment_type": "Full-Time"},
+            {
+                "title": "Associate Software Engineer",
+                "experience_required": "0-1 yrs (prior internship preferred)",
+                "employment_type": "FULLTIME",
+            },
             {"title": None, "experience_required": None},
         ]:
             self.assertEqual(classify_employment_type(job), "Full-Time (FTE)")
@@ -145,6 +150,40 @@ class TestEmailer(unittest.TestCase):
         html_fte = render_email_html(grouped_fte, recipient_email="test@example.com")
         self.assertNotIn('<div class="track-header track-header-internships">', html_fte)
         self.assertIn('<div class="track-header track-header-fte">', html_fte)
+
+    def test_render_zero_qualifying_ftes_transparent_notice(self):
+        intern_only_jobs = [
+            {
+                "title": "AI / ML Intern",
+                "company": "LabX",
+                "location": "Bengaluru",
+                "role_category": "AI / ML / GenAI",
+                "experience_required": "Internship",
+                "score": 9,
+                "match_reason": "Strong Python and LLM match.",
+                "url": "https://example.com/intern",
+            }
+        ]
+        grouped = group_and_sort_jobs(intern_only_jobs, min_score=7)
+        html = render_email_html(
+            grouped,
+            recipient_email="test@example.com",
+            min_score=7,
+            fte_evaluated_count=8,
+        )
+        self.assertIn('<div class="track-header track-header-internships">', html)
+        self.assertIn('<div class="track-header track-header-fte">', html)
+        self.assertIn("0 Full-Time (FTE) roles met the score", html)
+        self.assertIn("8 FTE candidates evaluated", html)
+
+        txt = render_plaintext_digest(
+            grouped,
+            recipient_email="test@example.com",
+            min_score=7,
+            fte_evaluated_count=8,
+        )
+        self.assertIn("FULL-TIME (FTE) (0 roles)", txt)
+        self.assertIn("8 FTE candidates evaluated", txt)
 
     def test_render_email_html_dynamic_model_and_safe_urls(self):
         jobs = [

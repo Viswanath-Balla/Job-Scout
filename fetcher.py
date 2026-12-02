@@ -8,6 +8,7 @@ from config import (
     RAPIDAPI_KEY,
     JSEARCH_DATE_POSTED,
     JSEARCH_QUERIES,
+    JSEARCH_QUERY_SPECS,
     SERPAPI_KEY,
     GREENHOUSE_COMPANY_SLUGS,
     LEVER_COMPANY_SLUGS,
@@ -31,6 +32,7 @@ class JobPosting(BaseModel):
     apply_url: str = Field(..., description="Direct link or application URL")
     source: str = Field(..., description="Data origin (e.g. JSearch, RemoteOK, Greenhouse, Lever)")
     posted_at: Optional[str] = Field(None, description="Timestamp or date string of job posting")
+    employment_type: Optional[str] = Field(None, description="Employment type (e.g. FULLTIME, INTERN)")
     inferred_cluster: Optional[str] = Field(None, description="Matched role cluster")
 
     @property
@@ -165,13 +167,28 @@ def is_valid_seniority(title: str, description: str = "") -> Tuple[bool, str]:
     return True, "Passed hard seniority filter"
 
 
-def is_internship_role(title: str, description: str = "") -> bool:
-    """Return True if the posting is primarily an internship role."""
+def is_internship_role(
+    title: str,
+    description: str = "",
+    employment_type: Optional[str] = None,
+) -> bool:
+    """
+    Return True if the posting is primarily an internship role.
+    Explicit FULLTIME employment_type overrides incidental description mentions
+    such as 'prior internship experience preferred'.
+    """
     title_lower = (title or "").lower()
     if re.search(r"\b(?:intern|internship|interns)\b", title_lower):
         return True
+
+    emp_lower = (employment_type or "").strip().lower()
+    if emp_lower in {"fulltime", "full_time", "full-time", "full time"}:
+        return False
+    if "intern" in emp_lower:
+        return True
+
     desc_prefix = (description or "")[:300].lower()
-    if re.search(r"\b(?:internship opportunity|summer intern|winter intern)\b", desc_prefix):
+    if re.search(r"\b(?:this is an internship|internship role|summer intern|winter intern)\b", desc_prefix):
         return True
     return False
 
@@ -186,7 +203,8 @@ def interleave_candidates_by_track(jobs: List[Any]) -> List[Any]:
     for job in jobs:
         title = job.title if hasattr(job, "title") else job.get("title", "")
         desc = job.description if hasattr(job, "description") else job.get("description", "")
-        if is_internship_role(title, desc):
+        emp_type = job.employment_type if hasattr(job, "employment_type") else job.get("employment_type")
+        if is_internship_role(title, desc, emp_type):
             intern_jobs.append(job)
         else:
             fte_jobs.append(job)
@@ -199,6 +217,38 @@ def interleave_candidates_by_track(jobs: List[Any]) -> List[Any]:
         if i < len(intern_jobs):
             balanced.append(intern_jobs[i])
     return balanced
+
+
+def select_balanced_candidates(jobs: List[Any], limit: int) -> List[Any]:
+    """
+    Select up to `limit` unseen candidates while reserving up to half of the
+    slots for unseen FTEs (and half for unseen Internships) when available,
+    filling any unused capacity from the other track.
+    """
+    if limit <= 0 or len(jobs) <= limit:
+        return interleave_candidates_by_track(jobs)
+
+    fte_jobs: List[Any] = []
+    intern_jobs: List[Any] = []
+    for job in jobs:
+        title = job.title if hasattr(job, "title") else job.get("title", "")
+        desc = job.description if hasattr(job, "description") else job.get("description", "")
+        emp_type = job.employment_type if hasattr(job, "employment_type") else job.get("employment_type")
+        if is_internship_role(title, desc, emp_type):
+            intern_jobs.append(job)
+        else:
+            fte_jobs.append(job)
+
+    half = max(limit // 2, 1)
+    fte_take = min(len(fte_jobs), half)
+    intern_take = min(len(intern_jobs), limit - fte_take)
+    # If interns were fewer than remaining capacity, give remaining slots to FTEs
+    if fte_take + intern_take < limit:
+        fte_take = min(len(fte_jobs), limit - intern_take)
+
+    selected_fte = fte_jobs[:fte_take]
+    selected_intern = intern_jobs[:intern_take]
+    return interleave_candidates_by_track(selected_fte + selected_intern)
 
 def is_non_target_role(title: str) -> Tuple[bool, str]:
     """
@@ -227,16 +277,26 @@ def is_non_target_role(title: str) -> Tuple[bool, str]:
 # SOURCE 1: JSearch API (RapidAPI)
 # ==============================================================================
 def fetch_jsearch_jobs(
-    queries: List[str] = JSEARCH_QUERIES,
+    queries: Optional[List[str]] = None,
     date_posted: str = JSEARCH_DATE_POSTED,
+    query_specs: Optional[List[Dict[str, Optional[str]]]] = None,
 ) -> List[JobPosting]:
     """
     Query the JSearch RapidAPI endpoint across the 4 clusters in India.
+    Uses employment_types ('FULLTIME' / 'INTERN') and job_requirements on dedicated
+    FTE queries so fresher full-time roles are not drowned out by internships.
     Uses 30.0s timeout with 1 retry on timeout/5xx and logs non-200 status/body clearly.
     """
     if not RAPIDAPI_KEY:
         print("[Fetcher] RAPIDAPI_KEY not found in environment. Skipping JSearch live query.")
         return []
+
+    if query_specs is not None:
+        specs = query_specs
+    elif queries is not None:
+        specs = [{"query": q, "employment_types": None, "job_requirements": None} for q in queries]
+    else:
+        specs = JSEARCH_QUERY_SPECS
 
     jobs: List[JobPosting] = []
     url = "https://jsearch.p.rapidapi.com/search-v2"
@@ -246,14 +306,23 @@ def fetch_jsearch_jobs(
     }
 
     with httpx.Client(timeout=30.0) as client:
-        for query in queries:
-            params = {
+        for spec in specs:
+            query = spec.get("query", "")
+            emp_type_param = spec.get("employment_types")
+            job_req_param = spec.get("job_requirements")
+
+            params: Dict[str, str] = {
                 "query": query,
                 "page": "1",
                 "num_pages": "1",
                 "country": "in",
                 "date_posted": date_posted,
             }
+            if emp_type_param:
+                params["employment_types"] = emp_type_param
+            if job_req_param:
+                params["job_requirements"] = job_req_param
+
             resp = None
             for attempt in range(2):  # Initial attempt + 1 retry on timeout/5xx
                 try:
@@ -297,6 +366,7 @@ def fetch_jsearch_jobs(
                     apply_url = item.get("job_apply_link") or item.get("job_google_link") or ""
                     desc = clean_html(item.get("job_description", ""))
                     posted_at = item.get("job_posted_at_datetime_utc") or item.get("job_posted_at_timestamp")
+                    item_emp_type = item.get("job_employment_type") or emp_type_param
 
                     if title and apply_url:
                         jobs.append(JobPosting(
@@ -307,6 +377,7 @@ def fetch_jsearch_jobs(
                             apply_url=apply_url,
                             source="JSearch",
                             posted_at=str(posted_at) if posted_at else None,
+                            employment_type=str(item_emp_type) if item_emp_type else None,
                         ))
             else:
                 body_preview = resp.text[:300].replace("\n", " ")
@@ -651,7 +722,7 @@ def fetch_and_filter_all_jobs() -> List[JobPosting]:
         filtered_jobs.append(job)
 
     balanced_jobs = interleave_candidates_by_track(filtered_jobs)
-    fte_cnt = sum(1 for j in balanced_jobs if not is_internship_role(j.title, j.description))
+    fte_cnt = sum(1 for j in balanced_jobs if not is_internship_role(j.title, j.description, j.employment_type))
     intern_cnt = len(balanced_jobs) - fte_cnt
 
     print("\n[Fetcher Diagnostic] Pre-Filter Rejection Breakdown:")
