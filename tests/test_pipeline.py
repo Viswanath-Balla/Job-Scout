@@ -621,5 +621,23 @@ class TestJobScoutPipeline(unittest.TestCase):
         for _, score_out in pairs:
             self.assertGreaterEqual(score_out.score, 7)
 
+    def test_run_pipeline_stops_completely_when_email_disabled(self):
+        from unittest.mock import patch
+        import main
+
+        with (
+            patch("main.EMAIL_ENABLED", False),
+            patch("main.init_db") as mock_db,
+            patch("main.fetch_and_filter_all_jobs") as mock_fetch,
+            patch("main.score_jobs_in_batches") as mock_score,
+            patch("emailer.send_digest_email") as mock_email,
+        ):
+            main.run_pipeline(limit=30, min_score=7, dry_run=False, sample_test=False, send_email=True)
+
+        mock_db.assert_not_called()
+        mock_fetch.assert_not_called()
+        mock_score.assert_not_called()
+        mock_email.assert_not_called()
+
 if __name__ == "__main__":
     unittest.main()

@@ -2,7 +2,7 @@ import argparse
 import sys
 from typing import List, Dict, Any
 
-from config import DB_PATH, RESUME_PATH, GEMINI_MODEL
+from config import DB_PATH, RESUME_PATH, GEMINI_MODEL, EMAIL_ENABLED
 from db import (
     init_db,
     is_job_seen,
@@ -81,6 +81,13 @@ def run_pipeline(
     send_email: bool = False,
 ):
     print_banner()
+
+    if not dry_run and not EMAIL_ENABLED:
+        print(
+            "[Pipeline] Service is paused (EMAIL_ENABLED=false). "
+            "Skipping job fetching, Gemini scoring, DB updates, and email dispatch."
+        )
+        return
 
     # 1. Initialize SQLite Database
     conn = init_db(DB_PATH)
