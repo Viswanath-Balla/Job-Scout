@@ -5,6 +5,7 @@ from emailer import (
     count_grouped_jobs,
     render_email_html,
     render_plaintext_digest,
+    send_digest_email,
     verify_smtp_credentials,
     get_sample_digest_jobs,
     PRIORITY_SECTION,
@@ -13,6 +14,7 @@ from emailer import (
     TRACK_ORDER,
     CATEGORY_ORDER,
 )
+from config import EMAIL_ENABLED, parse_bool_env
 
 class TestEmailer(unittest.TestCase):
     def setUp(self):
@@ -281,6 +283,61 @@ class TestEmailer(unittest.TestCase):
         success, message = verify_smtp_credentials(sender_email="", app_password="")
         self.assertFalse(success)
         self.assertIn("SENDER_EMAIL or GMAIL_APP_PASSWORD is not set", message)
+
+    def test_email_enabled_env_parsing(self):
+        self.assertIsInstance(EMAIL_ENABLED, bool)
+        self.assertTrue(parse_bool_env(None, default=True))
+        self.assertTrue(parse_bool_env("", default=True))
+        for truthy in ["true", "True", "1", "yes", "ON", "  yes  "]:
+            self.assertTrue(parse_bool_env(truthy, default=False))
+        for falsy in ["false", "False", "0", "no", "OFF", "  false  "]:
+            self.assertFalse(parse_bool_env(falsy, default=True))
+
+    def test_send_digest_email_respects_email_enabled(self):
+        from unittest.mock import patch, MagicMock
+
+        sample_jobs = [
+            {
+                "title": "Junior Python Developer",
+                "company": "Acme",
+                "location": "Bengaluru",
+                "role_category": "Backend / Python / SWE",
+                "experience_required": "0-1 yr",
+                "score": 9,
+                "match_reason": "Strong fit.",
+                "url": "https://example.com/1",
+            }
+        ]
+
+        # 1. When EMAIL_ENABLED=False, SMTP must NOT be called
+        with patch("emailer.EMAIL_ENABLED", False), patch("emailer.smtplib.SMTP") as mock_smtp:
+            ok = send_digest_email(
+                jobs=sample_jobs,
+                sender_email="sender@example.com",
+                app_password="app-password",
+                recipient_email="rcpt@example.com",
+                dry_run=False,
+            )
+            self.assertTrue(ok)
+            mock_smtp.assert_not_called()
+
+        # 2. When EMAIL_ENABLED=True, SMTP IS called
+        mock_server = MagicMock()
+        mock_smtp_cm = MagicMock()
+        mock_smtp_cm.__enter__.return_value = mock_server
+        with patch("emailer.EMAIL_ENABLED", True), patch("emailer.smtplib.SMTP", return_value=mock_smtp_cm) as mock_smtp:
+            ok = send_digest_email(
+                jobs=sample_jobs,
+                sender_email="sender@example.com",
+                app_password="app-password",
+                recipient_email="rcpt@example.com",
+                dry_run=False,
+            )
+            self.assertTrue(ok)
+            mock_smtp.assert_called_once()
+            mock_server.starttls.assert_called_once()
+            mock_server.login.assert_called_once_with("sender@example.com", "app-password")
+            mock_server.sendmail.assert_called_once()
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,5 +1,6 @@
 import os
 from pathlib import Path
+from typing import Optional
 from dotenv import load_dotenv
 
 # Load environment variables from .env file if present
@@ -82,6 +83,19 @@ def parse_priority_companies(raw: str = "") -> list[str]:
 PRIORITY_COMPANIES = parse_priority_companies(os.getenv("PRIORITY_COMPANIES", ""))
 
 # Email & SMTP Configuration
+def parse_bool_env(raw: Optional[str], default: bool = True) -> bool:
+    """Parse boolean environment variable supporting true/1/yes/on and false/0/no/off."""
+    if raw is None or not raw.strip():
+        return default
+    val = raw.strip().lower()
+    if val in {"true", "1", "yes", "on"}:
+        return True
+    if val in {"false", "0", "no", "off"}:
+        return False
+    return default
+
+
+EMAIL_ENABLED = parse_bool_env(os.getenv("EMAIL_ENABLED"), default=True)
 SENDER_EMAIL = os.getenv("SENDER_EMAIL", "")
 GMAIL_APP_PASSWORD = os.getenv("GMAIL_APP_PASSWORD", "")
 RECIPIENT_EMAIL = os.getenv("RECIPIENT_EMAIL", "viswanathballa1420@gmail.com")

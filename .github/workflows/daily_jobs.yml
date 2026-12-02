@@ -40,6 +40,7 @@ jobs:
           RECIPIENT_EMAIL: ${{ secrets.RECIPIENT_EMAIL }}
           RESUME_TEXT: ${{ secrets.RESUME_TEXT }}
           PRIORITY_COMPANIES: ${{ secrets.PRIORITY_COMPANIES }}
+          EMAIL_ENABLED: ${{ secrets.EMAIL_ENABLED }}
         run: |
           python main.py --send-email
 

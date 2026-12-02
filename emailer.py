@@ -11,6 +11,7 @@ from typing import List, Dict, Any, Tuple, Optional
 from jinja2 import Template
 
 from config import (
+    EMAIL_ENABLED,
     SENDER_EMAIL,
     GMAIL_APP_PASSWORD,
     RECIPIENT_EMAIL,
@@ -616,10 +617,13 @@ def send_digest_email(
     min_score: int = 7,
     dry_run: bool = False,
     fte_evaluated_count: Optional[int] = None,
+    email_enabled: Optional[bool] = None,
 ) -> bool:
     """
     Build and dispatch the daily job digest email via Gmail SMTP.
+    Respects EMAIL_ENABLED kill-switch when dry_run is False.
     """
+    is_email_enabled = EMAIL_ENABLED if email_enabled is None else email_enabled
     grouped_jobs = group_and_sort_jobs(jobs, min_score=min_score)
     total_matches, track_counts = count_grouped_jobs(grouped_jobs)
 
@@ -659,6 +663,13 @@ def send_digest_email(
         preview_path = Path("digest_preview.html")
         preview_path.write_text(html_content, encoding="utf-8")
         print(f"\n[Preview Saved] Full HTML digest written to: {preview_path.resolve()}")
+        return True
+
+    if not is_email_enabled:
+        print(
+            "[Emailer] Email sending is disabled (EMAIL_ENABLED=false). "
+            f"Skipping SMTP dispatch ({total_matches} qualifying role(s))."
+        )
         return True
 
     # Real Send Check
