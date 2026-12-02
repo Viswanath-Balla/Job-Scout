@@ -2,8 +2,8 @@ name: Daily Job Discovery & Resume Matching
 
 on:
   schedule:
-    # 15:30 UTC = 9:00 PM IST (Indian Standard Time, UTC+5:30)
-    - cron: '30 15 * * *'
+    # GitHub Actions cron runs in UTC: 03:30 UTC + 05:30 = 09:00 AM IST
+    - cron: '30 3 * * *'
   workflow_dispatch:
 
 permissions:
