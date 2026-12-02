@@ -11,7 +11,12 @@ from db import (
     get_top_scored_jobs,
     get_stats,
 )
-from fetcher import fetch_and_filter_all_jobs, is_internship_role, select_balanced_candidates
+from fetcher import (
+    fetch_and_filter_all_jobs,
+    is_internship_role,
+    is_priority_company,
+    select_balanced_candidates,
+)
 from scorer import (
     extract_resume_text,
     score_jobs_in_batches,
@@ -97,6 +102,7 @@ def run_pipeline(
             _, cluster_name = matches_target_cluster(job["title"], job["description"])
             if v_loc and v_sen:
                 job["inferred_cluster"] = cluster_name or "General / Unclassified"
+                job["is_priority"] = is_priority_company(job["company"])
                 candidates.append(job)
             else:
                 print(f"[Filter] Discarded '{job['title']}': {reason}")
@@ -159,6 +165,7 @@ def run_pipeline(
                 "role_category": score_res.role_category,
                 "experience_required": score_res.experience_required,
                 "employment_type": job.get("employment_type", ""),
+                "is_priority": bool(job.get("is_priority", False)),
                 "match_reason": score_res.match_reason,
                 "url": url,
             })
@@ -176,6 +183,7 @@ def run_pipeline(
         if is_internship_role(m.get("title", ""), "", m.get("employment_type"))
     )
     match_ftes = len(top_matches) - match_interns
+    match_priority = sum(1 for m in top_matches if m.get("is_priority"))
 
     print("\n" + "=" * 70)
     print(" Pipeline Run Summary")
@@ -186,7 +194,7 @@ def run_pipeline(
         print(f"   -> Single Fallback Jobs:    {', '.join(batch_stats['single_fallback_jobs'])}")
     if batch_stats["heuristic_fallback_jobs"]:
         print(f"   -> Heuristic Fallback Jobs: {', '.join(batch_stats['heuristic_fallback_jobs'])}")
-    print(f" Matches (Score >= {min_score}):   {len(top_matches)} (FTE: {match_ftes} | Intern: {match_interns})")
+    print(f" Matches (Score >= {min_score}):   {len(top_matches)} (FTE: {match_ftes} | Intern: {match_interns} | Priority: {match_priority})")
     print("=" * 70)
 
     if top_matches:

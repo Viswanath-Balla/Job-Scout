@@ -20,6 +20,7 @@ from config import (
     ROLE_CLUSTERS,
     NON_TARGET_TITLE_KEYWORDS,
     TARGET_OVERRIDE_KEYWORDS,
+    PRIORITY_COMPANIES,
 )
 from db import normalize_url, compute_job_key
 
@@ -34,6 +35,7 @@ class JobPosting(BaseModel):
     posted_at: Optional[str] = Field(None, description="Timestamp or date string of job posting")
     employment_type: Optional[str] = Field(None, description="Employment type (e.g. FULLTIME, INTERN)")
     inferred_cluster: Optional[str] = Field(None, description="Matched role cluster")
+    is_priority: bool = Field(False, description="Whether the hiring company matches PRIORITY_COMPANIES")
 
     @property
     def url(self) -> str:
@@ -193,10 +195,51 @@ def is_internship_role(
     return False
 
 
+_PRIORITY_ALIASES: Dict[str, List[str]] = {
+    "aws": ["amazon web services"],
+    "tcs": ["tata consultancy services"],
+}
+
+
+def is_priority_company(
+    company: Optional[str],
+    priority_companies: List[str] = PRIORITY_COMPANIES,
+) -> bool:
+    """
+    Match company name against priority_companies using case-insensitive
+    alphanumeric token boundaries (e.g. 'AWS' matches 'AWS India' but not 'Claws').
+    """
+    company_lower = (company or "").strip().lower()
+    if not company_lower:
+        return False
+
+    for target in priority_companies:
+        token = (target or "").strip().lower()
+        if not token:
+            continue
+        candidates = [token] + _PRIORITY_ALIASES.get(token, [])
+        for cand in candidates:
+            pattern = rf"(?<![a-z0-9]){re.escape(cand)}(?![a-z0-9])"
+            if re.search(pattern, company_lower):
+                return True
+    return False
+
+
+def _job_is_priority(job: Any) -> bool:
+    if hasattr(job, "is_priority"):
+        return bool(job.is_priority)
+    if isinstance(job, dict):
+        if "is_priority" in job:
+            return bool(job["is_priority"])
+        return is_priority_company(job.get("company"))
+    return False
+
+
 def interleave_candidates_by_track(jobs: List[Any]) -> List[Any]:
     """
     Round-robin interleave FTE and Internship candidates so neither track
-    crowds the other out when --limit is applied.
+    crowds the other out when --limit is applied, prioritizing priority-company
+    postings stably within each track.
     """
     fte_jobs: List[Any] = []
     intern_jobs: List[Any] = []
@@ -208,6 +251,9 @@ def interleave_candidates_by_track(jobs: List[Any]) -> List[Any]:
             intern_jobs.append(job)
         else:
             fte_jobs.append(job)
+
+    fte_jobs.sort(key=lambda j: not _job_is_priority(j))
+    intern_jobs.sort(key=lambda j: not _job_is_priority(j))
 
     balanced: List[Any] = []
     max_len = max(len(fte_jobs), len(intern_jobs))
@@ -223,7 +269,8 @@ def select_balanced_candidates(jobs: List[Any], limit: int) -> List[Any]:
     """
     Select up to `limit` unseen candidates while reserving up to half of the
     slots for unseen FTEs (and half for unseen Internships) when available,
-    filling any unused capacity from the other track.
+    filling any unused capacity from the other track. Priority-company roles
+    are stably placed first within each track.
     """
     if limit <= 0 or len(jobs) <= limit:
         return interleave_candidates_by_track(jobs)
@@ -238,6 +285,9 @@ def select_balanced_candidates(jobs: List[Any], limit: int) -> List[Any]:
             intern_jobs.append(job)
         else:
             fte_jobs.append(job)
+
+    fte_jobs.sort(key=lambda j: not _job_is_priority(j))
+    intern_jobs.sort(key=lambda j: not _job_is_priority(j))
 
     half = max(limit // 2, 1)
     fte_take = min(len(fte_jobs), half)
@@ -716,14 +766,16 @@ def fetch_and_filter_all_jobs() -> List[JobPosting]:
             record_rejection(reason)
             continue
 
-        # 3. Tag inferred cluster as metadata (never drop if unmatched; let Gemini score nuanced fit)
+        # 4. Tag inferred cluster and priority company metadata (never drop if unmatched; let Gemini score nuanced fit)
         _, cluster_name = matches_target_cluster(job.title, job.description)
         job.inferred_cluster = cluster_name or "General / Unclassified"
+        job.is_priority = is_priority_company(job.company)
         filtered_jobs.append(job)
 
     balanced_jobs = interleave_candidates_by_track(filtered_jobs)
     fte_cnt = sum(1 for j in balanced_jobs if not is_internship_role(j.title, j.description, j.employment_type))
     intern_cnt = len(balanced_jobs) - fte_cnt
+    priority_cnt = sum(1 for j in balanced_jobs if j.is_priority)
 
     print("\n[Fetcher Diagnostic] Pre-Filter Rejection Breakdown:")
     if rejection_reasons:
@@ -734,6 +786,6 @@ def fetch_and_filter_all_jobs() -> List[JobPosting]:
 
     print(
         f"\n[Fetcher] Postings passing to Gemini scorer: {len(balanced_jobs)} "
-        f"(Fresher/FTE: {fte_cnt} | Internships: {intern_cnt})"
+        f"(Fresher/FTE: {fte_cnt} | Internships: {intern_cnt} | Priority: {priority_cnt})"
     )
     return balanced_jobs

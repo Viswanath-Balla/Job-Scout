@@ -48,6 +48,39 @@ LEVER_COMPANY_SLUGS = [
     if s.strip()
 ]
 
+# Priority Companies Tracking (Comma-separated in .env / GitHub Secrets)
+DEFAULT_PRIORITY_COMPANIES = [
+    "Microsoft",
+    "Amazon",
+    "AWS",
+    "Netflix",
+    "NVIDIA",
+    "Accenture",
+    "Deloitte",
+    "TCS",
+    "Infosys",
+    "Google",
+    "Visa",
+    "Qualcomm",
+    "Sanofi",
+]
+
+
+def parse_priority_companies(raw: str = "") -> list[str]:
+    """Parse comma-separated priority companies, stripping whitespace and deduplicating case-insensitively."""
+    source = [c.strip() for c in raw.split(",") if c.strip()] if raw and raw.strip() else list(DEFAULT_PRIORITY_COMPANIES)
+    seen = set()
+    result = []
+    for name in source:
+        key = name.lower()
+        if key not in seen:
+            seen.add(key)
+            result.append(name)
+    return result
+
+
+PRIORITY_COMPANIES = parse_priority_companies(os.getenv("PRIORITY_COMPANIES", ""))
+
 # Email & SMTP Configuration
 SENDER_EMAIL = os.getenv("SENDER_EMAIL", "")
 GMAIL_APP_PASSWORD = os.getenv("GMAIL_APP_PASSWORD", "")

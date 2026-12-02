@@ -2,7 +2,7 @@ import unittest
 import tempfile
 from pathlib import Path
 
-from config import ROLE_CLUSTERS
+from config import ROLE_CLUSTERS, PRIORITY_COMPANIES, DEFAULT_PRIORITY_COMPANIES, parse_priority_companies
 from db import (
     init_db,
     is_job_seen,
@@ -21,6 +21,7 @@ from fetcher import (
     matches_target_cluster,
     clean_html,
     is_internship_role,
+    is_priority_company,
     interleave_candidates_by_track,
     select_balanced_candidates,
     fetch_jsearch_jobs,
@@ -480,6 +481,90 @@ class TestJobScoutPipeline(unittest.TestCase):
         intern_count = len(selected) - fte_count
         self.assertEqual(fte_count, 6)
         self.assertEqual(intern_count, 6)
+
+    def test_priority_companies_parsing_and_matching(self):
+        # Default list contains expected 13 companies
+        self.assertEqual(PRIORITY_COMPANIES, DEFAULT_PRIORITY_COMPANIES)
+        self.assertIn("AWS", PRIORITY_COMPANIES)
+        self.assertIn("TCS", PRIORITY_COMPANIES)
+
+        # Stripping & case-insensitive deduplication
+        parsed = parse_priority_companies("  Google , aws, NVIDIA , google , , TCS  ")
+        self.assertEqual(parsed, ["Google", "aws", "NVIDIA", "TCS"])
+
+        # Empty/whitespace falls back to defaults
+        self.assertEqual(parse_priority_companies("   "), DEFAULT_PRIORITY_COMPANIES)
+
+        # Positive matches (including short names & aliases)
+        for company in [
+            "Microsoft India",
+            "Amazon",
+            "AWS",
+            "Amazon Web Services",
+            "TCS Digital",
+            "Tata Consultancy Services",
+            "NVIDIA Corporation",
+            "Visa Inc.",
+            "Qualcomm India",
+            "Sanofi Healthcare",
+        ]:
+            self.assertTrue(
+                is_priority_company(company),
+                f"Expected '{company}' to match PRIORITY_COMPANIES",
+            )
+
+        # Negative matches (prevent false substring hits)
+        for non_priority in [
+            "Claws Analytics",
+            "Jaws Tech",
+            "Logistics India",
+            "Diagnostics Lab",
+            "Advisable AI",
+            "",
+            None,
+        ]:
+            self.assertFalse(
+                is_priority_company(non_priority),
+                f"Did not expect '{non_priority}' to match PRIORITY_COMPANIES",
+            )
+
+    def test_job_posting_is_priority_and_slot_prioritization(self):
+        posting = JobPosting(
+            title="Associate Software Engineer",
+            company="Microsoft",
+            location="Hyderabad",
+            description="Python and FastAPI",
+            apply_url="https://example.com/ms-1",
+            source="JSearch",
+            is_priority=True,
+        )
+        self.assertTrue(posting.is_priority)
+        self.assertTrue(posting.get("is_priority"))
+        self.assertTrue(posting.to_dict()["is_priority"])
+
+        # Priority companies should be placed first within each track while keeping FTE/Intern balance
+        jobs = [
+            JobPosting(
+                title="Regular FTE 1", company="Startup A", location="Bengaluru",
+                description="0-1 yrs", apply_url="https://example.com/1", source="Test", is_priority=False,
+            ),
+            JobPosting(
+                title="Regular Intern 1", company="Startup B", location="Bengaluru",
+                description="Internship", apply_url="https://example.com/2", source="Test", is_priority=False,
+            ),
+            JobPosting(
+                title="Priority FTE", company="Google", location="Bengaluru",
+                description="0-1 yrs", apply_url="https://example.com/3", source="Test", is_priority=True,
+            ),
+            JobPosting(
+                title="Priority Intern", company="NVIDIA", location="Bengaluru",
+                description="Internship", apply_url="https://example.com/4", source="Test", is_priority=True,
+            ),
+        ]
+        selected = select_balanced_candidates(jobs, limit=2)
+        self.assertEqual(len(selected), 2)
+        self.assertEqual(selected[0].company, "Google")
+        self.assertEqual(selected[1].company, "NVIDIA")
 
 if __name__ == "__main__":
     unittest.main()

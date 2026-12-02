@@ -39,6 +39,7 @@ jobs:
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
           RECIPIENT_EMAIL: ${{ secrets.RECIPIENT_EMAIL }}
           RESUME_TEXT: ${{ secrets.RESUME_TEXT }}
+          PRIORITY_COMPANIES: ${{ secrets.PRIORITY_COMPANIES }}
         run: |
           python main.py --send-email
 
