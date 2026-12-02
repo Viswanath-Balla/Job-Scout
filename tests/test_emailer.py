@@ -7,6 +7,9 @@ from emailer import (
     render_plaintext_digest,
     verify_smtp_credentials,
     get_sample_digest_jobs,
+    PRIORITY_SECTION,
+    INTERNSHIPS_SECTION,
+    FTE_SECTION,
     TRACK_ORDER,
     CATEGORY_ORDER,
 )
@@ -46,14 +49,14 @@ class TestEmailer(unittest.TestCase):
             self.assertEqual(classify_employment_type(job), "Full-Time (FTE)")
 
     def test_group_and_sort_jobs(self):
-        # Add a job with score < 7 and an extra Internship in AI / GenAI / ML
+        # Add a job with score < 7, a priority company intern, and a priority company FTE
         low_score_job = {
             "title": "Unrelated Tech Role",
-            "company": "Random Corp",
+            "company": "Microsoft",
             "location": "Bengaluru",
             "role_category": "Backend / Python / SWE",
             "score": 5,
-            "url": "https://example.com",
+            "url": "https://example.com/low",
             "match_reason": "Low fit.",
             "experience_required": "0-1 yr",
         }
@@ -67,39 +70,85 @@ class TestEmailer(unittest.TestCase):
             "match_reason": "Good fit.",
             "experience_required": "Internship",
         }
-        all_jobs = self.sample_jobs + [low_score_job, extra_ai_intern]
+        priority_intern = {
+            "title": "AI / ML Intern",
+            "company": "NVIDIA",
+            "location": "Bengaluru",
+            "role_category": "AI / ML / GenAI",
+            "score": 9,
+            "url": "https://example.com/nvidia-intern",
+            "match_reason": "Priority intern.",
+            "experience_required": "Internship",
+        }
+        priority_fte = {
+            "title": "Software Engineer (Fresher)",
+            "company": "Microsoft India",
+            "location": "Hyderabad",
+            "role_category": "AI / ML / GenAI",
+            "score": 10,
+            "url": "https://example.com/ms-fte",
+            "match_reason": "Priority FTE.",
+            "experience_required": "0-1 yr",
+        }
+        all_jobs = self.sample_jobs + [low_score_job, extra_ai_intern, priority_intern, priority_fte]
         grouped = group_and_sort_jobs(all_jobs, min_score=7)
 
-        # Check both tracks and all 4 categories exist
-        for track in TRACK_ORDER:
-            self.assertIn(track, grouped)
+        # Check all 3 sections and all 4 role categories exist
+        self.assertEqual(TRACK_ORDER, [PRIORITY_SECTION, INTERNSHIPS_SECTION, FTE_SECTION])
+        for section in TRACK_ORDER:
+            self.assertIn(section, grouped)
             for cat in CATEGORY_ORDER:
-                self.assertIn(cat, grouped[track])
+                self.assertIn(cat, grouped[section])
 
-        # Ensure low-score job was excluded
-        for track_map in grouped.values():
-            for jobs in track_map.values():
+        # Ensure low-score job was excluded & no job appears in more than one section
+        seen_urls = []
+        for section_map in grouped.values():
+            for jobs in section_map.values():
                 for j in jobs:
                     self.assertGreaterEqual(int(j["score"]), 7)
+                    seen_urls.append(j["url"])
+        self.assertEqual(len(seen_urls), len(set(seen_urls)))
 
-        # Ensure descending score order inside each (track, role) group
-        intern_ai_jobs = grouped["Internships"]["AI / GenAI / ML"]
+        # Priority company jobs must ONLY appear in PRIORITY_SECTION
+        priority_ai = grouped[PRIORITY_SECTION]["AI / GenAI / ML"]
+        self.assertEqual([j["company"] for j in priority_ai], ["Microsoft India", "NVIDIA"])
+        intern_ai_companies = [j["company"] for j in grouped[INTERNSHIPS_SECTION]["AI / GenAI / ML"]]
+        self.assertNotIn("NVIDIA", intern_ai_companies)
+        fte_ai_companies = [j["company"] for j in grouped[FTE_SECTION]["AI / GenAI / ML"]]
+        self.assertNotIn("Microsoft India", fte_ai_companies)
+
+        # Ensure descending score order inside each (section, role) group
+        intern_ai_jobs = grouped[INTERNSHIPS_SECTION]["AI / GenAI / ML"]
         self.assertGreaterEqual(len(intern_ai_jobs), 2)
         scores = [j["score"] for j in intern_ai_jobs]
         self.assertEqual(scores, sorted(scores, reverse=True))
 
-        fte_swe_jobs = grouped["Full-Time (FTE)"]["Python / Backend / SWE"]
+        fte_swe_jobs = grouped[FTE_SECTION]["Python / Backend / SWE"]
         self.assertGreaterEqual(len(fte_swe_jobs), 2)
         fte_scores = [j["score"] for j in fte_swe_jobs]
         self.assertEqual(fte_scores, sorted(fte_scores, reverse=True))
 
     def test_render_email_html(self):
-        grouped = group_and_sort_jobs(self.sample_jobs, min_score=7)
+        jobs_with_priority = self.sample_jobs + [
+            {
+                "title": "AI / ML Engineer (Fresher)",
+                "company": "Google",
+                "location": "Bengaluru",
+                "role_category": "AI / ML / GenAI",
+                "experience_required": "0-1 yr",
+                "score": 10,
+                "match_reason": "Priority company match.",
+                "url": "https://example.com/google-fte",
+            }
+        ]
+        grouped = group_and_sort_jobs(jobs_with_priority, min_score=7)
         html = render_email_html(grouped, recipient_email="viswanathballa1420@gmail.com")
 
-        # Two-level track headers and role categories
-        self.assertIn("Internships", html)
-        self.assertIn("Full-Time (FTE)", html)
+        # All three section headers & role categories in order
+        p_idx = html.index("Priority Companies (Internships &amp; FTE)")
+        i_idx = html.index(INTERNSHIPS_SECTION)
+        f_idx = html.index(FTE_SECTION)
+        self.assertTrue(p_idx < i_idx < f_idx)
         self.assertIn("AI / GenAI / ML", html)
         self.assertIn("Python / Backend / SWE", html)
 
@@ -116,15 +165,16 @@ class TestEmailer(unittest.TestCase):
         self.assertIn("Associate ML Engineer", html)
         self.assertIn("Apply &rarr;", html)
 
-    def test_render_plaintext_digest_tracks_and_single_track(self):
-        # 1. Both tracks present
-        grouped_both = group_and_sort_jobs(self.sample_jobs, min_score=7)
-        txt_both = render_plaintext_digest(grouped_both, recipient_email="test@example.com")
-        self.assertIn("INTERNSHIPS", txt_both)
-        self.assertIn("FULL-TIME (FTE)", txt_both)
-        self.assertIn("AI / GENAI / ML", txt_both)
+    def test_render_plaintext_digest_tracks_and_empty_states(self):
+        # 1. Non-priority Internships & FTEs present, Priority empty -> "No positions available" in Priority
+        grouped_sample = group_and_sort_jobs(self.sample_jobs, min_score=7)
+        txt_sample = render_plaintext_digest(grouped_sample, recipient_email="test@example.com")
+        self.assertIn(PRIORITY_SECTION.upper(), txt_sample)
+        self.assertIn(INTERNSHIPS_SECTION.upper(), txt_sample)
+        self.assertIn(FTE_SECTION.upper(), txt_sample)
+        self.assertIn("No positions available", txt_sample)
 
-        # 2. Only FTE track present (Internships empty -> omitted cleanly)
+        # 2. Only FTE track present (Priority & Internships empty -> both show "No positions available")
         fte_only_jobs = [
             {
                 "title": "Associate Backend Engineer",
@@ -140,16 +190,26 @@ class TestEmailer(unittest.TestCase):
         grouped_fte = group_and_sort_jobs(fte_only_jobs, min_score=7)
         total, counts = count_grouped_jobs(grouped_fte)
         self.assertEqual(total, 1)
-        self.assertEqual(counts["Internships"], 0)
-        self.assertEqual(counts["Full-Time (FTE)"], 1)
+        self.assertEqual(counts[PRIORITY_SECTION], 0)
+        self.assertEqual(counts[INTERNSHIPS_SECTION], 0)
+        self.assertEqual(counts[FTE_SECTION], 1)
 
         txt_fte = render_plaintext_digest(grouped_fte, recipient_email="test@example.com")
-        self.assertNotIn("==== INTERNSHIPS", txt_fte)
-        self.assertIn("FULL-TIME (FTE) (1 roles)", txt_fte)
+        self.assertEqual(txt_fte.count("No positions available"), 2)
+        self.assertIn(f"{FTE_SECTION.upper()} (1 roles)", txt_fte)
 
         html_fte = render_email_html(grouped_fte, recipient_email="test@example.com")
-        self.assertNotIn('<div class="track-header track-header-internships">', html_fte)
-        self.assertIn('<div class="track-header track-header-fte">', html_fte)
+        self.assertEqual(html_fte.count("No positions available"), 2)
+        self.assertIn("track-header-priority", html_fte)
+        self.assertIn("track-header-internships", html_fte)
+        self.assertIn("track-header-fte", html_fte)
+
+        # 3. All 3 sections empty -> all 3 display "No positions available"
+        grouped_empty = group_and_sort_jobs([], min_score=7)
+        html_empty = render_email_html(grouped_empty, recipient_email="test@example.com")
+        txt_empty = render_plaintext_digest(grouped_empty, recipient_email="test@example.com")
+        self.assertEqual(html_empty.count("No positions available"), 3)
+        self.assertEqual(txt_empty.count("No positions available"), 3)
 
     def test_render_zero_qualifying_ftes_transparent_notice(self):
         intern_only_jobs = [
@@ -171,10 +231,8 @@ class TestEmailer(unittest.TestCase):
             min_score=7,
             fte_evaluated_count=8,
         )
-        self.assertIn('<div class="track-header track-header-internships">', html)
-        self.assertIn('<div class="track-header track-header-fte">', html)
-        self.assertIn("0 Full-Time (FTE) roles met the score", html)
-        self.assertIn("8 FTE candidates evaluated", html)
+        self.assertIn(FTE_SECTION, html)
+        self.assertIn("No positions available (0 of 8 evaluated FTE candidates met score", html)
 
         txt = render_plaintext_digest(
             grouped,
@@ -182,8 +240,8 @@ class TestEmailer(unittest.TestCase):
             min_score=7,
             fte_evaluated_count=8,
         )
-        self.assertIn("FULL-TIME (FTE) (0 roles)", txt)
-        self.assertIn("8 FTE candidates evaluated", txt)
+        self.assertIn(f"{FTE_SECTION.upper()} (0 roles)", txt)
+        self.assertIn("No positions available (0 of 8 evaluated FTE candidates met score >= 7).", txt)
 
     def test_render_email_html_dynamic_model_and_safe_urls(self):
         jobs = [

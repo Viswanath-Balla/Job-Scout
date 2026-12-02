@@ -19,11 +19,17 @@ from config import (
     DB_PATH,
     GEMINI_MODEL,
 )
+from fetcher import is_priority_company
 
-# Standard Track & Category Ordering
+# Standard Section & Category Ordering
+PRIORITY_SECTION = "Priority Companies (Internships & FTE)"
+INTERNSHIPS_SECTION = "Internships (Excluding Priority Companies)"
+FTE_SECTION = "Full-Time (FTE) (Excluding Priority Companies)"
+
 TRACK_ORDER = [
-    "Internships",
-    "Full-Time (FTE)",
+    PRIORITY_SECTION,
+    INTERNSHIPS_SECTION,
+    FTE_SECTION,
 ]
 
 CATEGORY_ORDER = [
@@ -104,6 +110,11 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     font-size: 20px;
     font-weight: 800;
     letter-spacing: -0.3px;
+  }
+  .track-header-priority {
+    background: #fef3c7;
+    color: #92400e;
+    border-left: 5px solid #f59e0b;
   }
   .track-header-internships {
     background: #eff6ff;
@@ -268,35 +279,32 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     <div class="meta-badges">
       <span class="meta-badge">📅 {{ date_str }}</span>
       <span class="meta-badge">🎯 {{ total_jobs }} High-Match Roles (Score ≥ {{ min_score }})</span>
-      <span class="meta-badge">🎓 {{ track_counts.get('Internships', 0) }} Internships</span>
-      <span class="meta-badge">💼 {{ track_counts.get('Full-Time (FTE)', 0) }} Full-Time (FTE)</span>
+      <span class="meta-badge">⭐ {{ track_counts.get(priority_section, 0) }} Priority</span>
+      <span class="meta-badge">🎓 {{ track_counts.get(internships_section, 0) }} Internships</span>
+      <span class="meta-badge">💼 {{ track_counts.get(fte_section, 0) }} Full-Time (FTE)</span>
       <span class="meta-badge">📍 Hyderabad | Bengaluru | Mumbai | Pune | Chennai | Remote</span>
     </div>
   </div>
 
   <div class="content">
-    {% if total_jobs == 0 %}
-      <div class="empty-notice">
-        No new jobs met the score threshold (≥ {{ min_score }}) in this cycle. The crawler will re-scan across configured sources in the next scheduled run.
-      </div>
-    {% else %}
       {% for track in tracks %}
         {% set track_map = grouped_jobs.get(track, {}) %}
         {% set track_total = track_counts.get(track, 0) %}
-        {% if track_total > 0 or (track == 'Full-Time (FTE)' and fte_evaluated_count is not none) %}
-          <div class="track-section">
-            <div class="track-header {% if track == 'Internships' %}track-header-internships{% else %}track-header-fte{% endif %}">
-              <span>{% if track == 'Internships' %}🎓{% else %}💼{% endif %} {{ track }}</span>
-              <span class="track-count">{{ track_total }} {{ 'role' if track_total == 1 else 'roles' }}</span>
+        <div class="track-section">
+          <div class="track-header {% if track == priority_section %}track-header-priority{% elif track == internships_section %}track-header-internships{% else %}track-header-fte{% endif %}">
+            <span>{% if track == priority_section %}⭐{% elif track == internships_section %}🎓{% else %}💼{% endif %} {{ track }}</span>
+            <span class="track-count">{{ track_total }} {{ 'role' if track_total == 1 else 'roles' }}</span>
+          </div>
+
+          {% if track_total == 0 %}
+            <div class="empty-notice">
+              {% if track == fte_section and fte_evaluated_count is not none %}
+                No positions available (0 of {{ fte_evaluated_count }} evaluated FTE candidates met score &ge; {{ min_score }}).
+              {% else %}
+                No positions available
+              {% endif %}
             </div>
-
-            {% if track_total == 0 %}
-              <div class="empty-notice">
-                0 Full-Time (FTE) roles met the score &ge; {{ min_score }} quality bar today
-                ({{ fte_evaluated_count }} FTE candidates evaluated; lower-scoring or unrelated roles were filtered out).
-              </div>
-            {% endif %}
-
+          {% else %}
             {% for category in categories %}
               {% set jobs = track_map.get(category, []) %}
               {% if jobs %}
@@ -354,10 +362,9 @@ HTML_TEMPLATE = """<!DOCTYPE html>
                 </div>
               {% endif %}
             {% endfor %}
-          </div>
-        {% endif %}
+          {% endif %}
+        </div>
       {% endfor %}
-    {% endif %}
   </div>
 
   <div class="footer">
@@ -407,13 +414,25 @@ def classify_employment_type(job: Dict[str, Any]) -> str:
     return "Full-Time (FTE)"
 
 
+def _is_job_priority(job: Dict[str, Any]) -> bool:
+    """Return True if the job belongs to a configured priority company."""
+    if job.get("is_priority"):
+        return True
+    return is_priority_company(job.get("company"))
+
+
 def group_and_sort_jobs(
     jobs: List[Dict[str, Any]],
     min_score: int = 7,
 ) -> Dict[str, Dict[str, List[Dict[str, Any]]]]:
     """
-    Filter jobs with score >= min_score, group first by track ('Internships' vs 'Full-Time (FTE)')
-    and then by canonical job role category, sorting each role group by score descending.
+    Filter jobs with score >= min_score and partition them into three mutually
+    exclusive sections:
+      1. Priority Companies (Internships & FTE)
+      2. Internships (Excluding Priority Companies)
+      3. Full-Time (FTE) (Excluding Priority Companies)
+    Within each section, jobs are grouped by canonical role category and sorted
+    by score descending.
     """
     grouped: Dict[str, Dict[str, List[Dict[str, Any]]]] = {
         track: {cat: [] for cat in CATEGORY_ORDER}
@@ -428,21 +447,27 @@ def group_and_sort_jobs(
         if score < min_score:
             continue
 
-        track = classify_employment_type(job)
+        if _is_job_priority(job):
+            section = PRIORITY_SECTION
+        elif classify_employment_type(job) == "Internships":
+            section = INTERNSHIPS_SECTION
+        else:
+            section = FTE_SECTION
+
         raw_cat = job.get("role_category") or job.get("category") or ""
         standard_cat = map_to_standard_category(raw_cat)
 
-        if track not in grouped:
-            grouped[track] = {cat: [] for cat in CATEGORY_ORDER}
-        if standard_cat not in grouped[track]:
-            grouped[track][standard_cat] = []
+        if section not in grouped:
+            grouped[section] = {cat: [] for cat in CATEGORY_ORDER}
+        if standard_cat not in grouped[section]:
+            grouped[section][standard_cat] = []
 
-        grouped[track][standard_cat].append(job)
+        grouped[section][standard_cat].append(job)
 
-    # Sort each (track, category) group by score descending, then title/company
-    for track in grouped:
-        for cat in grouped[track]:
-            grouped[track][cat].sort(
+    # Sort each (section, category) group by score descending, then title/company
+    for section in grouped:
+        for cat in grouped[section]:
+            grouped[section][cat].sort(
                 key=lambda j: (
                     -int(j.get("score", 0) or 0),
                     str(j.get("title") or "").lower(),
@@ -456,7 +481,7 @@ def group_and_sort_jobs(
 def count_grouped_jobs(
     grouped_jobs: Dict[str, Dict[str, List[Dict[str, Any]]]],
 ) -> Tuple[int, Dict[str, int]]:
-    """Compute total qualifying jobs and per-track counts."""
+    """Compute total qualifying jobs and per-section counts."""
     track_counts: Dict[str, int] = {}
     total_jobs = 0
     for track in TRACK_ORDER:
@@ -474,7 +499,7 @@ def render_email_html(
     min_score: int = 7,
     fte_evaluated_count: Optional[int] = None,
 ) -> str:
-    """Render full HTML email string using Jinja2 with two-level track -> role grouping."""
+    """Render full HTML email string using Jinja2 with three mutually exclusive sections."""
     total_jobs, track_counts = count_grouped_jobs(grouped_jobs)
     date_str = datetime.now().strftime("%B %d, %Y")
 
@@ -482,6 +507,9 @@ def render_email_html(
     rendered = template.render(
         grouped_jobs=grouped_jobs,
         tracks=TRACK_ORDER,
+        priority_section=PRIORITY_SECTION,
+        internships_section=INTERNSHIPS_SECTION,
+        fte_section=FTE_SECTION,
         categories=CATEGORY_ORDER,
         track_counts=track_counts,
         total_jobs=total_jobs,
@@ -500,33 +528,34 @@ def render_plaintext_digest(
     min_score: int = 7,
     fte_evaluated_count: Optional[int] = None,
 ) -> str:
-    """Plain-text alternative for email clients without rich HTML rendering."""
+    """Plain-text alternative displaying all three sections in order."""
     total_jobs, track_counts = count_grouped_jobs(grouped_jobs)
     lines = [
         "=" * 70,
         f" JobScout-AI Daily Digest - {datetime.now().strftime('%B %d, %Y')}",
         f" Recipient: {recipient_email}",
-        f" Total: {total_jobs} roles ({track_counts.get('Internships', 0)} Internships | {track_counts.get('Full-Time (FTE)', 0)} Full-Time (FTE))",
+        (
+            f" Total: {total_jobs} roles "
+            f"(Priority: {track_counts.get(PRIORITY_SECTION, 0)} | "
+            f"Internships: {track_counts.get(INTERNSHIPS_SECTION, 0)} | "
+            f"Full-Time (FTE): {track_counts.get(FTE_SECTION, 0)})"
+        ),
         "=" * 70,
         "",
     ]
 
-    if total_jobs == 0:
-        lines.append("No new jobs met the minimum score threshold in this cycle.")
-        return "\n".join(lines)
-
     for track in TRACK_ORDER:
         track_total = track_counts.get(track, 0)
+        lines.append(f"\n==================== {track.upper()} ({track_total} roles) ====================")
         if track_total == 0:
-            if track == "Full-Time (FTE)" and fte_evaluated_count is not None:
-                lines.append(f"\n==================== {track.upper()} (0 roles) ====================")
+            if track == FTE_SECTION and fte_evaluated_count is not None:
                 lines.append(
-                    f"0 Full-Time (FTE) roles met the score >= {min_score} quality bar today "
-                    f"({fte_evaluated_count} FTE candidates evaluated; lower-scoring or unrelated roles were filtered out).\n"
+                    f"No positions available (0 of {fte_evaluated_count} evaluated FTE candidates met score >= {min_score}).\n"
                 )
+            else:
+                lines.append("No positions available\n")
             continue
 
-        lines.append(f"\n==================== {track.upper()} ({track_total} roles) ====================")
         cat_map = grouped_jobs.get(track, {})
         for category in CATEGORY_ORDER:
             jobs = cat_map.get(category, [])
@@ -618,8 +647,9 @@ def send_digest_email(
         print(f"Subject: {subject}")
         print(
             f"Matches: {total_matches} roles "
-            f"(Internships: {track_counts.get('Internships', 0)} | "
-            f"Full-Time (FTE): {track_counts.get('Full-Time (FTE)', 0)})"
+            f"(Priority: {track_counts.get(PRIORITY_SECTION, 0)} | "
+            f"Internships: {track_counts.get(INTERNSHIPS_SECTION, 0)} | "
+            f"Full-Time (FTE): {track_counts.get(FTE_SECTION, 0)})"
         )
         print("-" * 70)
         print(text_content[:800] + ("..." if len(text_content) > 800 else ""))
